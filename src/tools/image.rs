@@ -19,11 +19,11 @@ use std::sync::Arc;
 #[macros::mcp_tool(
     name = "agnes_generate_image",
     title = "Agnes Generate Image",
-    description = "Generate images with the Agnes-Image-2.1-Flash model. Supports text-to-image and image-to-image (transformation/editing). For image-to-image, pass one or more reference images as `image_urls`: each entry may be an http(s) URL, a local file path, a `data:` URI, or raw base64 text (local files and base64 are encoded as `data:` URIs and sent inline). Returns generated image URLs. Use a rich prompt: [Subject] + [Scene/Environment] + [Style] + [Lighting] + [Composition] + [Quality]. Optional enhance_prompt: when true, expand the prompt into a rich, detailed prompt before generation. INCREASES LATENCY by one extra chat-model call; leave false if your prompt is already detailed. On failure, falls back to the original prompt. Optional save_to: a local directory or file path; when set, the generated image(s) are downloaded there.",
+    description = "Generate images via text-to-image and image-to-image (transformation/editing). For image-to-image, pass one or more reference images as `image_urls`: each entry may be an http(s) URL, a local file path, a `data:` URI, or raw base64 text (local files and base64 are encoded as `data:` URIs and sent inline, so no public hosting is required). Returns generated image URLs. For best results use a rich prompt: [Subject] + [Scene/Environment] + [Style] + [Lighting] + [Composition] + [Quality]. Optional `enhance_prompt`: when true, expands the prompt into a rich, detailed prompt before generation (adds latency via one extra chat-model call; leave false if your prompt is already detailed; on failure falls back to the original prompt). Optional `save_to`: a local directory or file path; when set, the generated image(s) are downloaded there.",
     destructive_hint = false,
     idempotent_hint = false,
     open_world_hint = true,
-    read_only_hint = false
+    read_only_hint = true
 )]
 #[derive(Debug, Clone, Deserialize, Serialize, macros::JsonSchema)]
 pub struct GenerateImageToolParams {

@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[macros::mcp_tool(
     name = "agnes_image_recognition",
     title = "Agnes Image Recognition",
-    description = "Recognize, describe, analyze, and answer questions about images using the Agnes-2.0-Flash vision model. Pass an image (URL, local file path, or base64 data) and a question/instruction. Returns a textual description or answer.",
+    description = "Recognize, describe, analyze, and answer questions about images. Pass an image (URL, local file path, or base64 data) and a question/instruction. Returns a textual description or answer.",
     destructive_hint = false,
     idempotent_hint = true,
     open_world_hint = true,

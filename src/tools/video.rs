@@ -31,11 +31,11 @@ use std::sync::Arc;
 #[macros::mcp_tool(
     name = "agnes_generate_video",
     title = "Agnes Generate Video",
-    description = "Generate video with the Agnes-Video-V2.0 model. Supports text-to-video, image-to-video (single image), multi-image, and keyframe animation. Generation is asynchronous: this tool submits the task and returns a task id immediately — it never polls or blocks. Poll the result with the `agnes_video_status` tool (call it periodically until the task is done). Optional enhance_prompt: when true, expand the prompt into a rich, detailed prompt before generation. INCREASES LATENCY by one extra chat-model call; leave false if your prompt is already detailed. On failure, falls back to the original prompt.",
+    description = "Generate video via text-to-video, image-to-video (single image), multi-image, and keyframe animation. Generation is asynchronous: this tool submits the task and returns a task id immediately without polling or blocking. Poll the result with the `agnes_video_status` tool (call it periodically until the task is done). Optional `enhance_prompt`: when true, expands the prompt into a rich, detailed prompt before generation (adds latency via one extra chat-model call; leave false if your prompt is already detailed; on failure falls back to the original prompt).",
     destructive_hint = false,
     idempotent_hint = false,
     open_world_hint = true,
-    read_only_hint = false
+    read_only_hint = true
 )]
 #[derive(Debug, Clone, Deserialize, Serialize, macros::JsonSchema)]
 pub struct GenerateVideoToolParams {
@@ -282,7 +282,7 @@ impl Tool for GenerateVideoTool {
 #[macros::mcp_tool(
     name = "agnes_video_status",
     title = "Agnes Video Status",
-    description = "Retrieve the status (and result, when complete) of an Agnes video generation task by its task id. This tool performs a single status check and returns immediately — it never polls or blocks. Call it periodically until the task reports `completed`. Optional save_to: download the video to this local path once the task is complete (ignored if the task has not finished or has no video URL).",
+    description = "Retrieve the status (and result, when complete) of a video generation task by its task id. Performs a single status check and returns immediately — it never polls or blocks. Call it periodically until the task reports `completed`. Optional `save_to`: download the video to this local path once the task is complete (ignored if the task has not finished or has no video URL).",
     destructive_hint = false,
     idempotent_hint = true,
     open_world_hint = true,
