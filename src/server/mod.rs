@@ -5,7 +5,7 @@ pub mod transport;
 
 use crate::config::AppConfig;
 use crate::error::Result;
-use crate::tools::{create_default_registry, ToolRegistry};
+use crate::tools::{create_registry_from_app, ToolRegistry};
 use rust_mcp_sdk::schema::{
     Implementation, InitializeResult, ProtocolVersion, ServerCapabilities, ServerCapabilitiesTools,
 };
@@ -29,7 +29,8 @@ impl AgnesServer {
     /// Returns an error if the tool registry (and its HTTP client) cannot be
     /// constructed.
     pub fn new(config: AppConfig) -> Result<Self> {
-        let tool_registry = Arc::new(create_default_registry(&config.agnes)?);
+        config.validate()?;
+        let tool_registry = Arc::new(create_registry_from_app(&config)?);
         Ok(Self {
             config,
             tool_registry,

@@ -3,7 +3,8 @@
 
 #![allow(clippy::missing_docs_in_private_items)]
 
-use crate::tools::agnes_client::{extract_chat_text, ChatMessage, ChatRequest};
+use crate::routing::RouteKind;
+use crate::tools::agnes_client::{extract_chat_text, ChatMessage};
 use crate::tools::{agnes_client::AgnesClient, Tool};
 use crate::utils::resolve_image_input;
 use async_trait::async_trait;
@@ -106,26 +107,20 @@ impl Tool for ImageRecognitionTool {
             content: user_content,
         });
 
-        let request = ChatRequest {
-            model: self.client.text_model().to_string(),
-            messages,
-            temperature: None,
-            top_p: None,
-            max_tokens: None,
-        };
-        let body = serde_json::to_value(&request).map_err(|e| {
-            CallToolError::invalid_arguments(
-                "agnes_image_recognition",
-                Some(format!("serialization error: {e}")),
-            )
-        })?;
+        let body = serde_json::json!({
+            "messages": messages,
+        });
 
-        let response = self.client.chat_completions(&body).await.map_err(|e| {
-            CallToolError::from_message(format!("Agnes image recognition failed: {e}"))
-        })?;
+        let response = self
+            .client
+            .chat_completions_for(RouteKind::ImageRecognition, &body)
+            .await
+            .map_err(|e| {
+                CallToolError::from_message(format!("Agnes image recognition failed: {e}"))
+            })?;
 
-        let text = extract_chat_text(&response)
-            .unwrap_or_else(|| serde_json::to_string_pretty(&response).unwrap_or_default());
+        let text = extract_chat_text(&response.value)
+            .unwrap_or_else(|| serde_json::to_string_pretty(&response.value).unwrap_or_default());
 
         Ok(CallToolResult::text_content(vec![text.into()]))
     }
@@ -168,7 +163,7 @@ fn build_vision_content(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_detail;
+    use super::{build_vision_content, validate_detail};
 
     #[test]
     fn detail_valid_values() {
@@ -182,5 +177,27 @@ mod tests {
         for d in ["ultra", "medium", "", "4k", "best"] {
             assert!(validate_detail(d).is_err(), "{d} should be invalid");
         }
+    }
+
+    #[test]
+    fn build_vision_content_without_detail() {
+        let content = build_vision_content("What is this?", "https://example.com/img.png", None);
+        assert!(content.is_array());
+        let arr = content.as_array().expect("array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["type"], "text");
+        assert_eq!(arr[1]["type"], "image_url");
+        assert!(arr[1]["image_url"]["url"].is_string());
+    }
+
+    #[test]
+    fn build_vision_content_with_detail() {
+        let content = build_vision_content(
+            "What is this?",
+            "https://example.com/img.png",
+            Some("high".to_string()),
+        );
+        let arr = content.as_array().expect("array");
+        assert_eq!(arr[1]["image_url"]["detail"], "high");
     }
 }

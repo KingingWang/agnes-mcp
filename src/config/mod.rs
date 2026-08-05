@@ -7,7 +7,10 @@
 //! 4. Built-in defaults (lowest)
 
 use crate::error::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::path::Path;
 
 /// Default Agnes API base URL.
@@ -21,19 +24,66 @@ pub const MODEL_IMAGE: &str = "agnes-image-2.1-flash";
 pub const MODEL_VIDEO: &str = "agnes-video-v2.0";
 
 /// Top-level application configuration.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default)]
 pub struct AppConfig {
     /// Agnes API configuration.
-    #[serde(default)]
     pub agnes: AgnesConfig,
 
+    /// Explicit channel/model routing. `None` selects legacy `[agnes]` mode.
+    pub routing: Option<RoutingConfig>,
+
     /// Server / transport configuration.
-    #[serde(default)]
     pub server: ServerConfig,
 
     /// Logging configuration.
-    #[serde(default)]
     pub logging: LoggingConfig,
+}
+
+#[derive(Deserialize)]
+struct RawAppConfig {
+    agnes: Option<AgnesConfig>,
+    routing: Option<RoutingConfig>,
+    #[serde(default)]
+    server: ServerConfig,
+    #[serde(default)]
+    logging: LoggingConfig,
+}
+
+impl<'de> Deserialize<'de> for AppConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawAppConfig::deserialize(deserializer)?;
+        if raw.agnes.is_some() && raw.routing.is_some() {
+            return Err(serde::de::Error::custom(
+                "[agnes] and [routing] cannot be configured together; choose legacy or routing mode",
+            ));
+        }
+        Ok(Self {
+            agnes: raw.agnes.unwrap_or_default(),
+            routing: raw.routing,
+            server: raw.server,
+            logging: raw.logging,
+        })
+    }
+}
+
+impl Serialize for AppConfig {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("AppConfig", 3)?;
+        if let Some(routing) = &self.routing {
+            state.serialize_field("routing", routing)?;
+        } else {
+            state.serialize_field("agnes", &self.agnes)?;
+        }
+        state.serialize_field("server", &self.server)?;
+        state.serialize_field("logging", &self.logging)?;
+        state.end()
+    }
 }
 
 impl AppConfig {
@@ -45,8 +95,17 @@ impl AppConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| Error::config(format!("failed to read {}: {e}", path.display())))?;
-        let config: Self = toml::from_str(&content)?;
-        Ok(config)
+        Self::from_toml_str(&content)
+    }
+
+    /// Parse application configuration from TOML text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid TOML or mixed `[agnes]` / `[routing]`
+    /// configuration.
+    pub fn from_toml_str(content: &str) -> Result<Self> {
+        toml::from_str(content).map_err(Error::from)
     }
 
     /// Apply environment-variable overrides in place.
@@ -66,27 +125,51 @@ impl AppConfig {
     /// - `AGNES_MODEL_VIDEO`            → `agnes.model_video`
     /// - `AGNES_DISABLED_TOOLS`         → `agnes.disabled_tools` (comma-separated)
     pub fn apply_env(&mut self) {
-        // Multi-key support: AGNES_API_KEYS (comma-separated) takes precedence for
-        // the multi-key pool. AGNES_API_KEY still works for single-key setups.
-        if let Ok(keys_str) = std::env::var("AGNES_API_KEYS") {
-            if !keys_str.is_empty() {
-                self.agnes.api_keys = Some(
-                    keys_str
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect(),
-                );
+        if self.routing.is_none() {
+            // Multi-key support: AGNES_API_KEYS (comma-separated) takes
+            // precedence for the multi-key pool. AGNES_API_KEY still works for
+            // single-key setups.
+            if let Ok(keys_str) = std::env::var("AGNES_API_KEYS") {
+                if !keys_str.is_empty() {
+                    self.agnes.api_keys = Some(split_keys(&keys_str));
+                }
             }
-        }
-        if let Ok(key) = std::env::var("AGNES_API_KEY").or_else(|_| std::env::var("AGNES_TOKEN")) {
-            if !key.is_empty() {
-                self.agnes.api_key = Some(key);
+            if let Ok(key) =
+                std::env::var("AGNES_API_KEY").or_else(|_| std::env::var("AGNES_TOKEN"))
+            {
+                if !key.is_empty() {
+                    self.agnes.api_key = Some(key);
+                }
             }
-        }
-        if let Ok(base) = std::env::var("AGNES_BASE_URL") {
-            if !base.is_empty() {
-                self.agnes.base_url = base.trim_end_matches('/').to_string();
+            if let Ok(base) = std::env::var("AGNES_BASE_URL") {
+                if !base.is_empty() {
+                    self.agnes.base_url = base.trim_end_matches('/').to_string();
+                }
+            }
+            if let Ok(secs) = std::env::var("AGNES_KEY_COOLDOWN_SECS") {
+                if let Ok(parsed) = secs.trim().parse::<u64>() {
+                    self.agnes.key_cooldown_secs = parsed;
+                }
+            }
+            if let Ok(secs) = std::env::var("AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS") {
+                if let Ok(parsed) = secs.trim().parse::<u64>() {
+                    self.agnes.key_rate_limit_cooldown_secs = parsed;
+                }
+            }
+            if let Ok(model) = std::env::var("AGNES_MODEL_TEXT") {
+                if !model.is_empty() {
+                    self.agnes.model_text = model;
+                }
+            }
+            if let Ok(model) = std::env::var("AGNES_MODEL_IMAGE") {
+                if !model.is_empty() {
+                    self.agnes.model_image = model;
+                }
+            }
+            if let Ok(model) = std::env::var("AGNES_MODEL_VIDEO") {
+                if !model.is_empty() {
+                    self.agnes.model_video = model;
+                }
             }
         }
         if let Ok(host) = std::env::var("AGNES_MCP_HOST") {
@@ -104,34 +187,9 @@ impl AppConfig {
                 self.server.transport_mode = mode;
             }
         }
-        if let Ok(secs) = std::env::var("AGNES_KEY_COOLDOWN_SECS") {
-            if let Ok(parsed) = secs.trim().parse::<u64>() {
-                self.agnes.key_cooldown_secs = parsed;
-            }
-        }
-        if let Ok(secs) = std::env::var("AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS") {
-            if let Ok(parsed) = secs.trim().parse::<u64>() {
-                self.agnes.key_rate_limit_cooldown_secs = parsed;
-            }
-        }
         if let Ok(level) = std::env::var("AGNES_MCP_LOG_LEVEL") {
             if !level.is_empty() {
                 self.logging.level = level;
-            }
-        }
-        if let Ok(m) = std::env::var("AGNES_MODEL_TEXT") {
-            if !m.is_empty() {
-                self.agnes.model_text = m;
-            }
-        }
-        if let Ok(m) = std::env::var("AGNES_MODEL_IMAGE") {
-            if !m.is_empty() {
-                self.agnes.model_image = m;
-            }
-        }
-        if let Ok(m) = std::env::var("AGNES_MODEL_VIDEO") {
-            if !m.is_empty() {
-                self.agnes.model_video = m;
             }
         }
         if let Ok(list) = std::env::var("AGNES_DISABLED_TOOLS") {
@@ -152,14 +210,16 @@ impl AppConfig {
     ///
     /// Returns an error if the API key is missing or the base URL is invalid.
     pub fn validate(&self) -> Result<()> {
+        if let Some(routing) = &self.routing {
+            return routing.validate();
+        }
         if self.agnes.effective_api_keys().is_empty() {
             return Err(Error::config(
-                "agnes.api_key / agnes.api_keys is required. Set it in config.toml,                  the AGNES_API_KEY / AGNES_API_KEYS env var, or pass --api-key.",
+                "agnes.api_key / agnes.api_keys is required; set it in config.toml, \
+                 AGNES_API_KEY / AGNES_API_KEYS, or --api-key",
             ));
         }
-        if !self.agnes.base_url.starts_with("http://")
-            && !self.agnes.base_url.starts_with("https://")
-        {
+        if !is_http_base_url(&self.agnes.base_url) {
             return Err(Error::config(format!(
                 "agnes.base_url must start with http:// or https://, got: {}",
                 self.agnes.base_url
@@ -169,8 +229,326 @@ impl AppConfig {
     }
 }
 
-/// Agnes API configuration.
+/// Failure class eligible for cross-target fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackClass {
+    /// HTTP 401/403 authentication or authorization failure.
+    Auth,
+    /// HTTP 429 rate limit.
+    RateLimit,
+    /// Connection could not be established.
+    Connect,
+    /// Explicit HTTP 5xx response.
+    ServerError,
+    /// Request deadline elapsed.
+    Timeout,
+    /// Transport failed after request delivery may have occurred.
+    AmbiguousTransport,
+}
+
+/// Capability declared by a channel-local model alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    /// Text/chat completion.
+    Chat,
+    /// Multimodal image understanding.
+    Vision,
+    /// Image generation.
+    ImageGeneration,
+    /// Video generation.
+    VideoGeneration,
+}
+
+/// Global cross-target fallback defaults.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FallbackPolicyConfig {
+    /// Failure classes that may advance to the next target.
+    #[serde(default = "default_fallback_on")]
+    pub on: Vec<FallbackClass>,
+    /// Required second gate for possibly delivered requests.
+    #[serde(default)]
+    pub allow_ambiguous_transport: bool,
+}
+
+impl Default for FallbackPolicyConfig {
+    fn default() -> Self {
+        Self {
+            on: default_fallback_on(),
+            allow_ambiguous_transport: false,
+        }
+    }
+}
+
+/// One channel-local upstream model.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ModelConfig {
+    /// Upstream model identifier written into request bodies.
+    #[serde(default)]
+    pub name: String,
+    /// Operations this model supports.
+    #[serde(default)]
+    pub capabilities: Vec<ModelCapability>,
+}
+
+/// Connectivity, credentials, and models for one upstream provider.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct ChannelConfig {
+    /// Provider base URL.
+    #[serde(default)]
+    pub base_url: String,
+    /// Inline single API key.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Inline API key pool.
+    #[serde(default)]
+    pub api_keys: Option<Vec<String>>,
+    /// Name of an environment variable containing one API key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Name of an environment variable containing comma-separated API keys.
+    #[serde(default)]
+    pub api_keys_env: Option<String>,
+    /// Per-request timeout in seconds.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u64,
+    /// Maximum real key attempts for one target.
+    #[serde(default = "default_max_key_attempts")]
+    pub max_key_attempts: usize,
+    /// Cooldown after HTTP 401/403.
+    #[serde(default = "default_key_cooldown")]
+    pub auth_cooldown_secs: u64,
+    /// Cooldown after HTTP 429.
+    #[serde(default = "default_key_rate_limit_cooldown")]
+    pub rate_limit_cooldown_secs: u64,
+    /// Channel-local model aliases.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelConfig>,
+}
+
+impl fmt::Debug for ChannelConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChannelConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_count", &self.api_keys.as_ref().map_or(0, Vec::len))
+            .field("api_key_env", &self.api_key_env)
+            .field("api_keys_env", &self.api_keys_env)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("max_key_attempts", &self.max_key_attempts)
+            .field("auth_cooldown_secs", &self.auth_cooldown_secs)
+            .field("rate_limit_cooldown_secs", &self.rate_limit_cooldown_secs)
+            .field("models", &self.models)
+            .finish()
+    }
+}
+
+impl ChannelConfig {
+    /// Resolve, trim, merge, and deduplicate every configured key source.
+    #[must_use]
+    pub fn effective_api_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(inline) = &self.api_keys {
+            keys.extend(inline.iter().cloned());
+        }
+        if let Some(inline) = &self.api_key {
+            keys.extend(split_keys(inline));
+        }
+        if let Some(env_name) = &self.api_keys_env {
+            if let Ok(value) = std::env::var(env_name) {
+                keys.extend(split_keys(&value));
+            }
+        }
+        if let Some(env_name) = &self.api_key_env {
+            if let Ok(value) = std::env::var(env_name) {
+                keys.extend(split_keys(&value));
+            }
+        }
+        dedupe_keys(keys)
+    }
+}
+
+/// Ordered targets and optional failure override for one logical operation.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RouteConfig {
+    /// Ordered `channel.model_alias` references.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// Route-specific failure classes; replaces the global list when set.
+    #[serde(default)]
+    pub on: Option<Vec<FallbackClass>>,
+}
+
+/// Logical operation route tables.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RoutesConfig {
+    /// Image understanding via chat completions.
+    #[serde(default)]
+    pub image_recognition: Option<RouteConfig>,
+    /// Internal prompt enhancement chat completion.
+    #[serde(default)]
+    pub prompt_enhancement: Option<RouteConfig>,
+    /// Image generation.
+    #[serde(default)]
+    pub image_generation: Option<RouteConfig>,
+    /// Video task creation.
+    #[serde(default)]
+    pub video_generation: Option<RouteConfig>,
+}
+
+/// Explicit channel/model routing configuration.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RoutingConfig {
+    /// Global fallback policy.
+    #[serde(default)]
+    pub fallback: FallbackPolicyConfig,
+    /// Named upstream channels.
+    #[serde(default)]
+    pub channels: BTreeMap<String, ChannelConfig>,
+    /// Logical operation routes.
+    #[serde(default)]
+    pub routes: RoutesConfig,
+}
+
+impl RoutingConfig {
+    /// Validate channel identifiers, key sources, models, routes, and policies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable configuration error for the first invalid value.
+    pub fn validate(&self) -> Result<()> {
+        if self.channels.is_empty() {
+            return Err(Error::config("routing.channels must not be empty"));
+        }
+        validate_failure_classes("routing.fallback.on", &self.fallback.on)?;
+
+        for (channel_id, channel) in &self.channels {
+            validate_identifier("routing channel", channel_id)?;
+            if !is_http_base_url(&channel.base_url) {
+                return Err(Error::config(format!(
+                    "routing.channels.{channel_id}.base_url must start with http:// or https://"
+                )));
+            }
+            validate_env_source(channel_id, "api_key_env", channel.api_key_env.as_deref())?;
+            validate_env_source(channel_id, "api_keys_env", channel.api_keys_env.as_deref())?;
+            if channel.effective_api_keys().is_empty() {
+                return Err(Error::config(format!(
+                    "routing channel {channel_id:?} resolves to zero API keys"
+                )));
+            }
+            if channel.request_timeout_secs == 0 {
+                return Err(Error::config(format!(
+                    "routing.channels.{channel_id}.request_timeout_secs must be greater than zero"
+                )));
+            }
+            if channel.max_key_attempts == 0 {
+                return Err(Error::config(format!(
+                    "routing.channels.{channel_id}.max_key_attempts must be greater than zero"
+                )));
+            }
+            if channel.auth_cooldown_secs == 0 || channel.rate_limit_cooldown_secs == 0 {
+                return Err(Error::config(format!(
+                    "routing.channels.{channel_id} cooldown values must be greater than zero"
+                )));
+            }
+            if channel.models.is_empty() {
+                return Err(Error::config(format!(
+                    "routing.channels.{channel_id}.models must not be empty"
+                )));
+            }
+            for (model_alias, model) in &channel.models {
+                validate_identifier("routing model alias", model_alias)?;
+                if model.name.trim().is_empty() {
+                    return Err(Error::config(format!(
+                        "routing.channels.{channel_id}.models.{model_alias}.name must not be empty"
+                    )));
+                }
+                if model.capabilities.is_empty() {
+                    return Err(Error::config(format!(
+                        "routing.channels.{channel_id}.models.{model_alias}.capabilities must not be empty"
+                    )));
+                }
+            }
+        }
+
+        self.validate_required_route(
+            "image_recognition",
+            self.routes.image_recognition.as_ref(),
+            ModelCapability::Vision,
+        )?;
+        if let Some(route) = &self.routes.prompt_enhancement {
+            self.validate_route("prompt_enhancement", route, ModelCapability::Chat)?;
+        }
+        self.validate_required_route(
+            "image_generation",
+            self.routes.image_generation.as_ref(),
+            ModelCapability::ImageGeneration,
+        )?;
+        self.validate_required_route(
+            "video_generation",
+            self.routes.video_generation.as_ref(),
+            ModelCapability::VideoGeneration,
+        )?;
+        Ok(())
+    }
+
+    fn validate_required_route(
+        &self,
+        name: &str,
+        route: Option<&RouteConfig>,
+        capability: ModelCapability,
+    ) -> Result<()> {
+        let route = route
+            .ok_or_else(|| Error::config(format!("routing.routes.{name} must be configured")))?;
+        self.validate_route(name, route, capability)
+    }
+
+    fn validate_route(
+        &self,
+        name: &str,
+        route: &RouteConfig,
+        capability: ModelCapability,
+    ) -> Result<()> {
+        if route.targets.is_empty() {
+            return Err(Error::config(format!(
+                "routing.routes.{name}.targets must not be empty"
+            )));
+        }
+        if let Some(classes) = &route.on {
+            validate_failure_classes(&format!("routing.routes.{name}.on"), classes)?;
+        }
+        let mut seen = HashSet::with_capacity(route.targets.len());
+        for target in &route.targets {
+            if !seen.insert(target) {
+                return Err(Error::config(format!(
+                    "routing.routes.{name} contains duplicate target {target:?}"
+                )));
+            }
+            let (channel_id, model_alias) = parse_target(name, target)?;
+            let channel = self.channels.get(channel_id).ok_or_else(|| {
+                Error::config(format!(
+                    "routing.routes.{name} references unknown channel {channel_id:?}"
+                ))
+            })?;
+            let model = channel.models.get(model_alias).ok_or_else(|| {
+                Error::config(format!(
+                    "routing.routes.{name} references unknown model {target:?}"
+                ))
+            })?;
+            if !model.capabilities.contains(&capability) {
+                return Err(Error::config(format!(
+                    "routing.routes.{name} target {target:?} requires capability {capability:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Agnes API configuration.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct AgnesConfig {
     /// Agnes API base URL (no trailing slash).
     #[serde(default = "default_base_url")]
@@ -228,8 +606,33 @@ pub struct AgnesConfig {
     pub disabled_tools: Vec<String>,
 }
 
+impl fmt::Debug for AgnesConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgnesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_count", &self.api_keys.as_ref().map_or(0, Vec::len))
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("key_cooldown_secs", &self.key_cooldown_secs)
+            .field(
+                "key_rate_limit_cooldown_secs",
+                &self.key_rate_limit_cooldown_secs,
+            )
+            .field("model_text", &self.model_text)
+            .field("model_image", &self.model_image)
+            .field("model_video", &self.model_video)
+            .field("disabled_tools", &self.disabled_tools)
+            .finish()
+    }
+}
+
 const fn default_request_timeout() -> u64 {
     180
+}
+
+const fn default_max_key_attempts() -> usize {
+    3
 }
 
 const fn default_key_cooldown() -> u64 {
@@ -238,6 +641,15 @@ const fn default_key_cooldown() -> u64 {
 
 const fn default_key_rate_limit_cooldown() -> u64 {
     60
+}
+
+pub(crate) fn default_fallback_on() -> Vec<FallbackClass> {
+    vec![
+        FallbackClass::Auth,
+        FallbackClass::RateLimit,
+        FallbackClass::Connect,
+        FallbackClass::ServerError,
+    ]
 }
 
 fn default_base_url() -> String {
@@ -287,23 +699,14 @@ impl AgnesConfig {
     /// Empty strings and duplicates are dropped; the first occurrence wins.
     #[must_use]
     pub fn effective_api_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys = Vec::new();
         if let Some(list) = &self.api_keys {
             keys.extend(list.iter().cloned());
         }
         if let Some(single) = &self.api_key {
-            keys.extend(single.split(',').map(|s| s.trim().to_string()));
+            keys.extend(split_keys(single));
         }
-        let mut seen = std::collections::HashSet::new();
-        // Trim each key, drop empties (including whitespace-only), dedup
-        // preserving first-occurrence order.
-        keys = keys
-            .into_iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
-        keys.retain(|k| seen.insert(k.clone()));
-        keys
+        dedupe_keys(keys)
     }
 
     /// Returns the merged, deduped list of API keys, or an error if empty.
@@ -318,6 +721,91 @@ impl AgnesConfig {
         }
         Ok(keys)
     }
+}
+
+fn split_keys(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn dedupe_keys(keys: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    keys.into_iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .filter(|key| seen.insert(key.clone()))
+        .collect()
+}
+
+fn is_http_base_url(value: &str) -> bool {
+    let value = value.trim();
+    (value.starts_with("http://") || value.starts_with("https://")) && value.len() > "http://".len()
+}
+
+fn validate_identifier(kind: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(Error::config(format!(
+            "{kind} {value:?} must match [A-Za-z0-9_-]+"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_env_source(channel_id: &str, field: &str, value: Option<&str>) -> Result<()> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let valid = !value.is_empty()
+        && value.bytes().enumerate().all(|(index, byte)| {
+            matches!(
+                (index, byte),
+                (0, b'A'..=b'Z' | b'a'..=b'z' | b'_')
+                    | (_, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_')
+            )
+        });
+    if !valid {
+        return Err(Error::config(format!(
+            "routing.channels.{channel_id}.{field} must be a valid environment-variable name"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_failure_classes(name: &str, classes: &[FallbackClass]) -> Result<()> {
+    let mut seen = Vec::with_capacity(classes.len());
+    for class in classes {
+        if seen.contains(class) {
+            return Err(Error::config(format!(
+                "{name} contains duplicate failure class {class:?}"
+            )));
+        }
+        seen.push(*class);
+    }
+    Ok(())
+}
+
+fn parse_target<'a>(route_name: &str, target: &'a str) -> Result<(&'a str, &'a str)> {
+    let (channel_id, model_alias) = target.split_once('.').ok_or_else(|| {
+        Error::config(format!(
+            "routing.routes.{route_name} target {target:?} must use channel.model"
+        ))
+    })?;
+    if model_alias.contains('.') {
+        return Err(Error::config(format!(
+            "routing.routes.{route_name} target {target:?} must contain exactly one separator"
+        )));
+    }
+    validate_identifier("routing channel reference", channel_id)?;
+    validate_identifier("routing model reference", model_alias)?;
+    Ok((channel_id, model_alias))
 }
 
 /// Server / transport configuration.
@@ -394,7 +882,7 @@ impl Default for LoggingConfig {
 /// different threads. Acquiring this guard at the top of each
 /// env-mutating test forces them to run one at a time.
 #[cfg(test)]
-fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
     use std::sync::{Mutex, OnceLock, PoisonError};
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     // If a previous test panicked while holding the lock, recover so that
@@ -637,6 +1125,251 @@ mod tests {
         assert_eq!(cfg.agnes.key_rate_limit_cooldown_secs, 111);
         std::env::remove_var("AGNES_KEY_COOLDOWN_SECS");
         std::env::remove_var("AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS");
+    }
+
+    fn routing_toml() -> String {
+        r#"
+[routing.fallback]
+on = ["auth", "rate_limit", "connect", "server_error"]
+
+[routing.channels.primary]
+base_url = "https://primary.example.com"
+api_keys = ["primary-a", "primary-b"]
+
+[routing.channels.primary.models.vision]
+name = "primary-vision"
+capabilities = ["chat", "vision"]
+
+[routing.channels.primary.models.image]
+name = "primary-image"
+capabilities = ["image_generation"]
+
+[routing.channels.primary.models.video]
+name = "primary-video"
+capabilities = ["video_generation"]
+
+[routing.channels.backup]
+base_url = "https://backup.example.com"
+api_key = "backup-key"
+
+[routing.channels.backup.models.vision]
+name = "backup-vision"
+capabilities = ["chat", "vision"]
+
+[routing.channels.backup.models.image]
+name = "backup-image"
+capabilities = ["image_generation"]
+
+[routing.channels.backup.models.video]
+name = "backup-video"
+capabilities = ["video_generation"]
+
+[routing.routes.image_recognition]
+targets = ["primary.vision", "backup.vision"]
+
+[routing.routes.prompt_enhancement]
+targets = ["primary.vision", "backup.vision"]
+
+[routing.routes.image_generation]
+targets = ["primary.image", "backup.image"]
+
+[routing.routes.video_generation]
+targets = ["primary.video", "backup.video"]
+on = ["auth", "rate_limit", "connect"]
+"#
+        .to_string()
+    }
+
+    fn valid_routing_config() -> AppConfig {
+        AppConfig::from_toml_str(&routing_toml()).expect("routing TOML")
+    }
+
+    #[test]
+    fn routing_config_parses_and_validates() {
+        let cfg = valid_routing_config();
+        assert!(cfg.routing.is_some());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.routing.as_ref().expect("routing").channels.len(), 2);
+    }
+
+    #[test]
+    fn app_config_serialization_preserves_exclusive_mode() {
+        let routing = valid_routing_config();
+        let serialized = toml::to_string(&routing).expect("serialize routing config");
+        assert!(serialized.contains("[routing"));
+        assert!(!serialized.contains("[agnes]"));
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse routing config");
+        assert!(reparsed.routing.is_some());
+
+        let mut legacy = AppConfig::default();
+        legacy.agnes.api_key = Some("legacy-key".to_string());
+        let serialized = toml::to_string(&legacy).expect("serialize legacy config");
+        assert!(serialized.contains("[agnes]"));
+        assert!(!serialized.contains("[routing"));
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse legacy config");
+        assert!(reparsed.routing.is_none());
+    }
+
+    #[test]
+    fn routing_rejects_mixed_legacy_upstream_mode() {
+        let mixed = format!("[agnes]\napi_key = \"legacy-secret\"\n{}", routing_toml());
+        let error = AppConfig::from_toml_str(&mixed)
+            .expect_err("mixed mode must fail")
+            .to_string();
+        assert!(error.contains("[agnes]"));
+        assert!(error.contains("[routing]"));
+        assert!(!error.contains("legacy-secret"));
+    }
+
+    #[test]
+    fn routing_mode_ignores_legacy_upstream_environment() {
+        let _env = super::env_test_lock();
+        std::env::set_var("AGNES_API_KEY", "legacy-env-secret");
+        std::env::set_var("AGNES_BASE_URL", "https://legacy-env.example.com");
+        std::env::set_var("AGNES_MODEL_TEXT", "legacy-env-model");
+        std::env::set_var("AGNES_MCP_PORT", "9012");
+
+        let mut cfg = valid_routing_config();
+        cfg.apply_env();
+
+        assert!(cfg.agnes.api_key.is_none());
+        assert_eq!(cfg.agnes.base_url, DEFAULT_AGNES_BASE_URL);
+        assert_eq!(cfg.agnes.model_text, MODEL_TEXT);
+        assert_eq!(cfg.server.port, 9012);
+
+        std::env::remove_var("AGNES_API_KEY");
+        std::env::remove_var("AGNES_BASE_URL");
+        std::env::remove_var("AGNES_MODEL_TEXT");
+        std::env::remove_var("AGNES_MCP_PORT");
+    }
+
+    #[test]
+    fn channel_secret_sources_merge_trim_and_dedupe() {
+        let _env = super::env_test_lock();
+        std::env::set_var("TEST_ROUTING_KEYS", " env-a, inline-b, env-b ");
+        std::env::set_var("TEST_ROUTING_KEY", "env-c");
+        let channel: ChannelConfig = toml::from_str(
+            r#"
+base_url = "https://example.com"
+api_keys = [" inline-a ", "inline-b"]
+api_key = "inline-c, inline-a"
+api_keys_env = "TEST_ROUTING_KEYS"
+api_key_env = "TEST_ROUTING_KEY"
+"#,
+        )
+        .expect("channel config");
+
+        assert_eq!(
+            channel.effective_api_keys(),
+            ["inline-a", "inline-b", "inline-c", "env-a", "env-b", "env-c"]
+        );
+
+        std::env::remove_var("TEST_ROUTING_KEYS");
+        std::env::remove_var("TEST_ROUTING_KEY");
+    }
+
+    #[test]
+    fn routing_validation_rejects_bad_references_and_values() {
+        let mut cfg = valid_routing_config();
+        let routing = cfg.routing.as_mut().expect("routing");
+        routing
+            .routes
+            .image_recognition
+            .as_mut()
+            .expect("route")
+            .targets = vec!["primary.missing".to_string()];
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("unknown model"));
+
+        let mut cfg = valid_routing_config();
+        let routing = cfg.routing.as_mut().expect("routing");
+        routing
+            .routes
+            .image_generation
+            .as_mut()
+            .expect("route")
+            .targets = vec!["primary.vision".to_string()];
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("ImageGeneration"));
+
+        let mut cfg = valid_routing_config();
+        cfg.routing
+            .as_mut()
+            .expect("routing")
+            .channels
+            .get_mut("primary")
+            .expect("primary")
+            .max_key_attempts = 0;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("max_key_attempts"));
+    }
+
+    #[test]
+    fn routing_validation_rejects_duplicate_and_malformed_targets() {
+        let mut cfg = valid_routing_config();
+        let route = cfg
+            .routing
+            .as_mut()
+            .expect("routing")
+            .routes
+            .image_recognition
+            .as_mut()
+            .expect("route");
+        route.targets = vec!["primary.vision".to_string(), "primary.vision".to_string()];
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate target"));
+
+        let mut cfg = valid_routing_config();
+        cfg.routing
+            .as_mut()
+            .expect("routing")
+            .routes
+            .image_recognition
+            .as_mut()
+            .expect("route")
+            .targets = vec!["primary.vision.extra".to_string()];
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("exactly one separator"));
+    }
+
+    #[test]
+    fn routing_debug_output_redacts_inline_keys() {
+        let cfg = valid_routing_config();
+        let debug = format!("{cfg:?}");
+        for secret in ["primary-a", "primary-b", "backup-key"] {
+            assert!(!debug.contains(secret), "debug leaked {secret}");
+        }
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn routing_rejects_unknown_enum_values_during_parse() {
+        let bad_failure = routing_toml().replace(
+            "on = [\"auth\", \"rate_limit\", \"connect\", \"server_error\"]",
+            "on = [\"not_a_failure\"]",
+        );
+        assert!(AppConfig::from_toml_str(&bad_failure).is_err());
+
+        let bad_capability = routing_toml().replace(
+            "capabilities = [\"chat\", \"vision\"]",
+            "capabilities = [\"telepathy\"]",
+        );
+        assert!(AppConfig::from_toml_str(&bad_capability).is_err());
     }
 }
 

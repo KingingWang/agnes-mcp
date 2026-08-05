@@ -37,13 +37,13 @@ pub struct ServeArgs {
     pub config: PathBuf,
 
     /// Agnes API base URL.
-    #[arg(long, env = "AGNES_BASE_URL")]
+    #[arg(long)]
     pub base_url: Option<String>,
 
     /// Agnes API key. Repeatable (`--api-key sk-1 --api-key sk-2`) to build a
     /// round-robin pool. Falls back to the `AGNES_API_KEY` env var when no
     /// flag is passed.
-    #[arg(long, env = "AGNES_API_KEY", action = clap::ArgAction::Append)]
+    #[arg(long, action = clap::ArgAction::Append)]
     pub api_key: Vec<String>,
 
     /// Transport mode: stdio, http, sse, hybrid.
@@ -59,15 +59,15 @@ pub struct ServeArgs {
     pub port: Option<u16>,
 
     /// Agnes chat/text model identifier.
-    #[arg(long, env = "AGNES_MODEL_TEXT")]
+    #[arg(long)]
     pub model_text: Option<String>,
 
     /// Agnes image generation model identifier.
-    #[arg(long, env = "AGNES_MODEL_IMAGE")]
+    #[arg(long)]
     pub model_image: Option<String>,
 
     /// Agnes video generation model identifier.
-    #[arg(long, env = "AGNES_MODEL_VIDEO")]
+    #[arg(long)]
     pub model_video: Option<String>,
 
     /// Disable a built-in MCP tool by name (repeatable, e.g.

@@ -69,3 +69,31 @@ fn registry_ignores_unknown_disabled_names() {
     // Unknown names ignored; whitespace-only entries dropped.
     assert_eq!(registry.len(), AVAILABLE_TOOLS.len());
 }
+
+#[test]
+fn routing_app_config_builds_default_registry() {
+    use agnes_mcp::tools::{create_registry_from_app, AVAILABLE_TOOLS};
+
+    let mut cfg =
+        AppConfig::from_toml_str(include_str!("../config.example.toml")).expect("routing example");
+    cfg.routing
+        .as_mut()
+        .expect("routing")
+        .channels
+        .get_mut("agnes")
+        .expect("agnes channel")
+        .api_key = Some("sk-test".to_string());
+    cfg.validate().expect("valid routing config");
+
+    let registry = create_registry_from_app(&cfg).expect("routing registry");
+    assert_eq!(registry.len(), AVAILABLE_TOOLS.len());
+}
+
+#[test]
+fn app_config_default_update_syntax_remains_supported() {
+    let cfg = AppConfig {
+        routing: None,
+        ..AppConfig::default()
+    };
+    assert_eq!(cfg.server.transport_mode, "stdio");
+}

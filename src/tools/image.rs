@@ -117,8 +117,8 @@ impl Tool for GenerateImageTool {
             CallToolError::invalid_arguments("agnes_generate_image", Some(e.to_string()))
         })?;
 
-        // Optional prompt enhancement. On failure, fall back to the original
-        // prompt and append a warning to the output (D3/D4 contract).
+        // Enhancement failure is nonfatal: preserve the original prompt and
+        // report one warning in the tool result.
         let mut effective_prompt = params.prompt.clone();
         let mut enhanced_note: Option<String> = None;
         let mut warning: Option<String> = None;
@@ -148,7 +148,6 @@ impl Tool for GenerateImageTool {
         );
 
         let mut body = serde_json::json!({
-            "model": self.client.image_model(),
             "prompt": effective_prompt,
             "size": params.size,
         });
@@ -166,11 +165,15 @@ impl Tool for GenerateImageTool {
         }
         body["extra_body"] = serde_json::Value::Object(extra_body);
 
-        let response = self.client.images_generations(&body).await.map_err(|e| {
-            CallToolError::from_message(format!("Agnes image generation failed: {e}"))
-        })?;
+        let response = self
+            .client
+            .images_generations_routed(&body)
+            .await
+            .map_err(|e| {
+                CallToolError::from_message(format!("Agnes image generation failed: {e}"))
+            })?;
 
-        let urls = collect_urls(&response);
+        let urls = collect_urls(&response.value);
         let mode = if image_urls.is_empty() {
             "text-to-image"
         } else {
@@ -181,7 +184,7 @@ impl Tool for GenerateImageTool {
             {
                 let mut out = format!(
                     "Image generated ({mode}), but no downloadable URL was returned.\n\nRaw response:\n{}",
-                    serde_json::to_string_pretty(&response).unwrap_or_default()
+                    serde_json::to_string_pretty(&response.value).unwrap_or_default()
                 );
                 if let Some(note) = &enhanced_note {
                     let _ = writeln!(out, "\nEnhanced prompt: {note}");
@@ -207,7 +210,8 @@ impl Tool for GenerateImageTool {
                 out.push('\n');
             }
             if let Some(save_to) = &params.save_to {
-                let report = save_images(&self.client, &urls, save_to).await;
+                let report =
+                    save_images(&self.client, &urls, save_to, response.served_by.channel_idx).await;
                 let _ = writeln!(out, "{report}");
             }
             out
@@ -221,7 +225,12 @@ impl Tool for GenerateImageTool {
 ///
 /// Returns a single-line report: either `Saved to: <paths>` or, on failure,
 /// `[download failed: <reason>]`.
-async fn save_images(client: &AgnesClient, urls: &[String], save_to: &str) -> String {
+async fn save_images(
+    client: &AgnesClient,
+    urls: &[String],
+    save_to: &str,
+    channel_idx: usize,
+) -> String {
     if urls.is_empty() {
         return String::new();
     }
@@ -238,7 +247,7 @@ async fn save_images(client: &AgnesClient, urls: &[String], save_to: &str) -> St
         } else {
             dest.clone()
         };
-        match client.download_url(url, &target).await {
+        match client.download_url_for(url, &target, channel_idx).await {
             Ok(abs) => saved.push(abs.display().to_string()),
             Err(e) => errors.push(format!("{url}: {e}")),
         }

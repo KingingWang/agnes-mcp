@@ -8,14 +8,17 @@ use base64::prelude::*;
 /// If `image` is an `http(s)://` URL it is returned unchanged. If it is a path
 /// to a local file, the file is read and encoded as a `data:` URI with the
 /// guessed MIME type. If it already looks like a `data:` URI it is returned
-/// unchanged. Otherwise the input is treated as raw base64 data wrapped in a
-/// `data:image/png;base64,` URI.
+/// unchanged. Otherwise the input is validated as raw base64 data, normalized,
+/// and wrapped in a `data:image/png;base64,` URI.
 ///
 /// # Errors
 ///
 /// Returns an error if a local file path is given but cannot be read.
 pub fn resolve_image_input(image: &str) -> crate::error::Result<String> {
     let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return Err(crate::error::Error::config("image input cannot be empty"));
+    }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return Ok(trimmed.to_string());
     }
@@ -30,8 +33,29 @@ pub fn resolve_image_input(image: &str) -> crate::error::Result<String> {
         let b64 = BASE64_STANDARD.encode(&bytes);
         return Ok(format!("data:{mime};base64,{b64}"));
     }
-    // Fall back to treating the input as raw base64.
-    Ok(format!("data:image/png;base64,{trimmed}"))
+    // If the input looks like a file path (contains a path separator or has a
+    // file extension) but the file does not exist, return an error rather than
+    // silently treating the path as raw base64 data.
+    if looks_like_path(trimmed) {
+        return Err(crate::error::Error::config(format!(
+            "image file not found: {trimmed}"
+        )));
+    }
+    // Fall back to validated raw base64, accepting either padded or unpadded
+    // standard encoding. Re-encoding guarantees upstream receives canonical
+    // padding instead of surfacing a remote "incorrect padding" error.
+    let bytes = BASE64_STANDARD
+        .decode(trimmed)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(trimmed))
+        .map_err(|error| {
+            crate::error::Error::config(format!(
+                "image input is neither an existing file nor valid base64: {error}"
+            ))
+        })?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(bytes)
+    ))
 }
 
 /// Guess a MIME type from a file extension.
@@ -168,9 +192,75 @@ fn ext_from_url_suffix(name: &str) -> Option<String> {
     }
 }
 
+/// Heuristic: does `s` look like a file path rather than raw base64 data?
+///
+/// Base64 is restricted to `A-Za-z0-9+/=` (and optionally whitespace).  If
+/// the string contains a path separator or has a common image file extension,
+/// it is almost certainly a path that was meant to resolve to a file.
+fn looks_like_path(s: &str) -> bool {
+    let path = std::path::Path::new(s);
+    if path.is_absolute()
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || s.contains('\\')
+    {
+        return true;
+    }
+
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_image_input_rejects_missing_absolute_file_path() {
+        let error = resolve_image_input(
+            "/workspace/inbox/20260806-012223-6ca3b68720dc824fd47eac0b769a-q-0.jpg",
+        )
+        .expect_err("missing absolute image path should fail locally");
+
+        assert!(error.to_string().contains("image file not found"));
+    }
+
+    #[test]
+    fn resolve_image_input_rejects_missing_relative_file_path() {
+        let error = resolve_image_input("./inbox/missing-image.jpg")
+            .expect_err("missing relative image path should fail locally");
+
+        assert!(error.to_string().contains("image file not found"));
+    }
+
+    #[test]
+    fn resolve_image_input_normalizes_unpadded_raw_base64() {
+        let raw = BASE64_STANDARD_NO_PAD.encode(b"image bytes");
+
+        let resolved = resolve_image_input(&raw).expect("valid unpadded base64");
+
+        assert_eq!(
+            resolved,
+            format!(
+                "data:image/png;base64,{}",
+                BASE64_STANDARD.encode(b"image bytes")
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_image_input_rejects_invalid_raw_base64() {
+        let error = resolve_image_input("not valid base64!")
+            .expect_err("invalid raw base64 should fail locally");
+
+        assert!(error.to_string().contains("valid base64"));
+    }
 
     #[test]
     fn derive_filename_from_url_with_ext() {

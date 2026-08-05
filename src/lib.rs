@@ -38,6 +38,7 @@
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod routing;
 pub mod server;
 pub mod tools;
 pub mod utils;

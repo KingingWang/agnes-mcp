@@ -8,7 +8,8 @@
 #![allow(clippy::missing_docs_in_private_items)]
 
 use crate::error::Result;
-use crate::tools::agnes_client::{extract_chat_text, AgnesClient, ChatMessage, ChatRequest};
+use crate::routing::RouteKind;
+use crate::tools::agnes_client::{extract_chat_text, AgnesClient, ChatMessage};
 
 /// Target modality for prompt enhancement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,19 +49,18 @@ pub(crate) async fn enhance_prompt(
         },
     ];
 
-    let request = ChatRequest {
-        model: client.text_model().to_string(),
-        messages,
-        temperature: Some(0.8),
-        top_p: None,
-        max_tokens: Some(512),
-    };
-    let body = serde_json::to_value(&request)?;
+    let body = serde_json::json!({
+        "messages": messages,
+        "temperature": 0.8,
+        "max_tokens": 512,
+    });
 
-    let response = client.chat_completions(&body).await?;
+    let response = client
+        .chat_completions_for(RouteKind::PromptEnhancement, &body)
+        .await?;
 
-    let text = extract_chat_text(&response).map_or_else(
-        || serde_json::to_string_pretty(&response).unwrap_or_default(),
+    let text = extract_chat_text(&response.value).map_or_else(
+        || serde_json::to_string_pretty(&response.value).unwrap_or_default(),
         |t| t.trim().to_string(),
     );
 

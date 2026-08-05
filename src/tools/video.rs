@@ -116,14 +116,10 @@ impl GenerateVideoTool {
     /// Build the request body from validated parameters.
     ///
     /// Callers must validate `num_frames` via [`crate::utils::validate_num_frames`]
-    /// before calling this.
-    fn build_body(
-        params: &GenerateVideoToolParams,
-        video_model: &str,
-        prompt: &str,
-    ) -> serde_json::Value {
+    /// before calling this. The returned body is model-independent; the routing
+    /// layer injects the model field.
+    fn build_body(params: &GenerateVideoToolParams, prompt: &str) -> serde_json::Value {
         let mut body = serde_json::json!({
-            "model": video_model,
             "prompt": prompt,
             "width": params.width,
             "height": params.height,
@@ -208,7 +204,8 @@ impl Tool for GenerateVideoTool {
             }
         }
 
-        // Optional prompt enhancement (D3/D4 contract).
+        // Enhancement failure is nonfatal: preserve the original prompt and
+        // report one warning in the tool result.
         let mut effective_prompt = params.prompt.clone();
         let mut enhanced_note: Option<String> = None;
         let mut warning: Option<String> = None;
@@ -226,11 +223,15 @@ impl Tool for GenerateVideoTool {
             }
         }
 
-        let body = Self::build_body(&params, self.client.video_model(), &effective_prompt);
+        let body = Self::build_body(&params, &effective_prompt);
 
-        let (response, key_idx) = self.client.create_video_task(&body).await.map_err(|e| {
-            CallToolError::from_message(format!("Agnes video creation failed: {e}"))
-        })?;
+        let (response, binding) =
+            self.client
+                .create_video_task_routed(&body)
+                .await
+                .map_err(|e| {
+                    CallToolError::from_message(format!("Agnes video creation failed: {e}"))
+                })?;
 
         let Some(task_id) = extract_task_id(&response) else {
             let mut msg = format!(
@@ -247,10 +248,7 @@ impl Tool for GenerateVideoTool {
             return Ok(CallToolResult::text_content(vec![msg.into()]));
         };
 
-        // Pin this task to the key that created it, so all subsequent status
-        // queries (via agnes_video_status) reuse the same key. Agnes ties task
-        // ownership to the creating key.
-        self.client.record_task_key(&task_id, key_idx);
+        self.client.record_task_binding(&task_id, binding);
 
         let image_count = params.image_urls.as_ref().map_or(0, Vec::len);
         let mode_label = match (params.mode.as_deref(), image_count) {
@@ -349,7 +347,11 @@ impl Tool for VideoStatusTool {
 
         if let (Some(save_to), Some(url)) = (&params.save_to, video_url.as_deref()) {
             if status == TaskStatus::Done {
-                let report = save_video(&self.client, url, save_to).await;
+                let channel_idx = self
+                    .client
+                    .task_binding_for_task(&params.task_id)
+                    .map_or(0, |binding| binding.channel_idx);
+                let report = save_video(&self.client, url, save_to, channel_idx).await;
                 let _ = writeln!(content, "{report}");
             }
         }
@@ -399,7 +401,7 @@ fn render_task_result(
 }
 
 /// Download a video URL to `save_to` (a file path or directory).
-async fn save_video(client: &AgnesClient, url: &str, save_to: &str) -> String {
+async fn save_video(client: &AgnesClient, url: &str, save_to: &str, channel_idx: usize) -> String {
     use crate::utils::derive_filename;
     use std::path::PathBuf;
 
@@ -410,7 +412,7 @@ async fn save_video(client: &AgnesClient, url: &str, save_to: &str) -> String {
     } else {
         dest
     };
-    match client.download_url(url, &target).await {
+    match client.download_url_for(url, &target, channel_idx).await {
         Ok(abs) => format!("Saved to: {}", abs.display()),
         Err(e) => format!("[download failed: {e}]"),
     }
@@ -435,8 +437,11 @@ mod tests {
             num_inference_steps: None,
             enhance_prompt: false,
         };
-        let body = GenerateVideoTool::build_body(&params, "test-video-model", "a cat");
-        assert_eq!(body["model"], "test-video-model");
+        let body = GenerateVideoTool::build_body(&params, "a cat");
+        assert!(
+            body.get("model").is_none(),
+            "body should not contain model field"
+        );
         assert_eq!(body["prompt"], "a cat");
         assert!(body.get("image").is_none());
         assert!(body.get("extra_body").is_none());
@@ -457,7 +462,11 @@ mod tests {
             num_inference_steps: None,
             enhance_prompt: false,
         };
-        let body = GenerateVideoTool::build_body(&params, "test-video-model", "a cat");
+        let body = GenerateVideoTool::build_body(&params, "animate");
+        assert!(
+            body.get("model").is_none(),
+            "body should not contain model field"
+        );
         assert_eq!(body["image"], "https://example.com/i.png");
     }
 
@@ -479,7 +488,11 @@ mod tests {
             num_inference_steps: None,
             enhance_prompt: false,
         };
-        let body = GenerateVideoTool::build_body(&params, "test-video-model", "a cat");
+        let body = GenerateVideoTool::build_body(&params, "transition");
+        assert!(
+            body.get("model").is_none(),
+            "body should not contain model field"
+        );
         assert_eq!(body["extra_body"]["mode"], "keyframes");
         assert_eq!(body["extra_body"]["image"].as_array().unwrap().len(), 2);
     }
@@ -495,5 +508,26 @@ mod tests {
         );
         assert!(content.contains("completed"));
         assert!(content.contains("https://example.com/v.mp4"));
+    }
+
+    #[test]
+    fn build_body_includes_all_optional_fields() {
+        let params = GenerateVideoToolParams {
+            prompt: "test".to_string(),
+            image_urls: None,
+            mode: None,
+            width: 1152,
+            height: 768,
+            num_frames: 121,
+            frame_rate: 24.0,
+            negative_prompt: Some("blur".to_string()),
+            seed: Some(42),
+            num_inference_steps: Some(50),
+            enhance_prompt: false,
+        };
+        let body = GenerateVideoTool::build_body(&params, "test");
+        assert_eq!(body["negative_prompt"], "blur");
+        assert_eq!(body["seed"], 42);
+        assert_eq!(body["num_inference_steps"], 50);
     }
 }

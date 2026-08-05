@@ -1,25 +1,25 @@
 //! HTTP client for the Agnes AI API.
 //!
-//! Wraps [`reqwest`] with the Agnes base URL, a round-robin pool of API
-//! keys, timeouts, and normalizes error responses returned by the API.
+//! Wraps [`reqwest`] with ordered channel/model routes, per-channel
+//! round-robin key pools, timeouts, and normalized error responses.
 //!
-//! Video task affinity: Agnes ties each video `task_id` to the API key that
-//! created it (querying with a different key is treated as a possible key
-//! leak). The client records `task_id -> key_idx` on creation and reuses the
-//! same key for every subsequent status query.
+//! Video task affinity: Agnes ties each video `task_id` to the channel and API
+//! key that created it. The client records a full [`TaskBinding`] and reuses
+//! exactly that channel/key for every subsequent status query.
 //!
 //! Multi-key retry & cooldown: when an API key returns HTTP 429 (rate
 //! limited) or 401/403 (auth failure), it is cooled down for a configurable
 //! duration and the request is retried on the next healthy key. Video task
 //! queries are pinned to the creating key and never retried on a different key.
 
-use crate::config::AgnesConfig;
+use crate::config::{AgnesConfig, AppConfig, FallbackClass};
 use crate::error::{Error, Result};
+use crate::routing::{ResolvedRoutingConfig, RouteKind, RoutedResponse, ServedBy, TaskBinding};
 use reqwest::{Client, Method};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Default)]
 struct KeyHealth {
     cooldown_until: AtomicU64,
+    cooldown_class: AtomicU8,
 }
 
 impl KeyHealth {
@@ -38,6 +39,14 @@ impl KeyHealth {
     fn is_available(&self) -> bool {
         let until = self.cooldown_until.load(Ordering::Relaxed);
         until == 0 || unix_now() >= until
+    }
+
+    /// The failure class that caused the current cooldown, if any.
+    fn cooldown_class(&self) -> Option<FallbackClass> {
+        if self.is_available() {
+            return None;
+        }
+        decode_cooldown_class(self.cooldown_class.load(Ordering::Relaxed))
     }
 
     /// Seconds remaining until the cooldown elapses, or `0` if available.
@@ -50,6 +59,24 @@ impl KeyHealth {
     }
 }
 
+/// Encode a [`FallbackClass`] as a compact atomic-storable value.
+const fn encode_cooldown_class(class: FallbackClass) -> u8 {
+    match class {
+        FallbackClass::Auth => 1,
+        FallbackClass::RateLimit => 2,
+        _ => 0,
+    }
+}
+
+/// Reverse [`encode_cooldown_class`].
+const fn decode_cooldown_class(value: u8) -> Option<FallbackClass> {
+    match value {
+        1 => Some(FallbackClass::Auth),
+        2 => Some(FallbackClass::RateLimit),
+        _ => None,
+    }
+}
+
 /// Current unix timestamp in seconds.
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -57,372 +84,569 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Asynchronous client for the Agnes AI API.
-pub struct AgnesClient {
-    base_url: String,
-    api_keys: Vec<String>,
-    next_key: AtomicUsize,
-    /// task_id -> index into `api_keys`. Used to keep video task queries on
-    /// the same key that created the task (Agnes requires this).
-    task_keys: RwLock<HashMap<String, usize>>,
+/// Mutable runtime state for one immutable resolved channel.
+struct ChannelRuntime {
     http: Client,
-    model_text: String,
-    model_image: String,
-    model_video: String,
-    /// Per-key health state, parallel to `api_keys`.
+    next_key: AtomicUsize,
+    /// Per-key health state, parallel to the resolved channel key pool.
     key_health: Vec<KeyHealth>,
-    /// Cooldown (seconds) after HTTP 401/403 (auth failure / revoked key).
-    auth_cooldown_secs: u64,
-    /// Cooldown (seconds) after HTTP 429 (rate limited).
-    rate_limit_cooldown_secs: u64,
+}
+
+/// A failed target attempt with policy-relevant structured facts.
+struct AttemptFailure {
+    error: Error,
+    class: Option<FallbackClass>,
+    reason: &'static str,
+}
+
+/// Sanitized failed-attempt summary used when a route is exhausted.
+struct AttemptSummary {
+    channel_id: String,
+    model_alias: String,
+    reason: &'static str,
+    message: String,
+}
+
+/// Asynchronous client for configured Agnes-compatible upstream channels.
+pub struct AgnesClient {
+    routing: ResolvedRoutingConfig,
+    channel_runtime: Vec<ChannelRuntime>,
+    /// `task_id -> full channel/key affinity`.
+    task_bindings: RwLock<HashMap<String, TaskBinding>>,
 }
 
 impl AgnesClient {
-    /// Maximum retry attempts in the round-robin path. Capped to avoid
-    /// pathological looping when many keys are simultaneously rate-limited.
-    const MAX_RETRY_ATTEMPTS: usize = 3;
-
-    /// Create a new client from the Agnes configuration.
+    /// Create a legacy-compatible client from one `[agnes]` configuration.
     ///
     /// # Errors
     ///
     /// Returns an error if the API key is missing or the HTTP client cannot be
     /// built.
     pub fn new(config: &AgnesConfig) -> Result<Self> {
-        let api_keys = config.require_api_keys()?;
-        if api_keys.len() > 1 {
-            tracing::info!(
-                "agnes client configured with {} API keys (round-robin load balancing)",
-                api_keys.len()
-            );
-        }
-        let http = Client::builder()
-            .timeout(Duration::from_secs(config.request_timeout_secs))
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(crate::user_agent())
-            .build()
-            .map_err(|e| Error::http(format!("failed to build http client: {e}")))?;
+        let routing = ResolvedRoutingConfig::from_legacy(config)?;
+        Self::from_routing(&routing)
+    }
 
-        let key_count = api_keys.len();
+    /// Create a client from an application configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when routing normalization or an HTTP client fails.
+    pub fn from_app(config: &AppConfig) -> Result<Self> {
+        let routing = ResolvedRoutingConfig::from_app(config)?;
+        Self::from_routing(&routing)
+    }
+
+    /// Create a client from normalized channel/model routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a per-channel HTTP client cannot be built.
+    pub fn from_routing(routing: &ResolvedRoutingConfig) -> Result<Self> {
+        let mut channel_runtime = Vec::with_capacity(routing.channels.len());
+        for channel in &routing.channels {
+            if channel.api_keys.len() > 1 {
+                tracing::info!(
+                    channel = %channel.id,
+                    key_count = channel.api_keys.len(),
+                    "upstream channel configured with round-robin API keys"
+                );
+            }
+            let http = Client::builder()
+                .timeout(Duration::from_secs(channel.request_timeout_secs))
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(crate::user_agent())
+                .build()
+                .map_err(|e| {
+                    Error::http(format!(
+                        "failed to build HTTP client for channel {}: {e}",
+                        channel.id
+                    ))
+                })?;
+            channel_runtime.push(ChannelRuntime {
+                http,
+                next_key: AtomicUsize::new(0),
+                key_health: (0..channel.api_keys.len())
+                    .map(|_| KeyHealth::default())
+                    .collect(),
+            });
+        }
         Ok(Self {
-            base_url: config.base_url.clone(),
-            api_keys,
-            next_key: AtomicUsize::new(0),
-            task_keys: RwLock::new(HashMap::new()),
-            http,
-            model_text: config.model_text.clone(),
-            model_image: config.model_image.clone(),
-            model_video: config.model_video.clone(),
-            key_health: (0..key_count).map(|_| KeyHealth::default()).collect(),
-            auth_cooldown_secs: config.key_cooldown_secs,
-            rate_limit_cooldown_secs: config.key_rate_limit_cooldown_secs,
+            routing: routing.clone(),
+            channel_runtime,
+            task_bindings: RwLock::new(HashMap::new()),
         })
     }
 
-    /// Number of API keys in the round-robin pool.
+    /// Total number of API keys across all configured channels.
     #[must_use]
     pub fn api_key_count(&self) -> usize {
-        self.api_keys.len()
+        self.routing
+            .channels
+            .iter()
+            .map(|channel| channel.api_keys.len())
+            .sum()
     }
 
     /// Return the next API key in round-robin order, ignoring cooldown state.
     ///
-    /// **Test-only.** Production code must go through [`Self::select_healthy_key_idx`]
-    /// / [`Self::request_with_retry`] which respect per-key cooldowns. This helper
-    /// exists solely to verify the underlying atomic round-robin counter in unit
-    /// tests without coupling to cooldown behaviour.
+    /// **Test-only.** Production code must go through the routed request path,
+    /// which respects per-key cooldowns. This helper exists solely to verify
+    /// the underlying atomic round-robin counter in unit tests without
+    /// coupling to cooldown behaviour.
     #[cfg(test)]
     #[must_use]
     pub fn next_api_key(&self) -> &str {
-        let idx = self.next_key.fetch_add(1, Ordering::Relaxed) % self.api_keys.len();
-        &self.api_keys[idx]
+        let channel = &self.routing.channels[0];
+        let runtime = &self.channel_runtime[0];
+        let idx = runtime.next_key.fetch_add(1, Ordering::Relaxed) % channel.api_keys.len();
+        channel.api_keys[idx].expose_secret()
     }
 
-    /// Record that `task_id` was created with key at `key_idx`.
+    /// Record video task affinity using only a key index.
     ///
-    /// Stored in-process only; lost on server restart. Subsequent calls to
-    /// [`Self::key_index_for_task`] and [`Self::get_video_task`] pin requests
-    /// for this task to the same key.
+    /// # Deprecation
+    ///
+    /// In routing mode with multiple channels, this method hardcodes
+    /// `channel_idx = 0`, which is incorrect when the task was created by a
+    /// fallback channel. Use [`Self::record_task_binding`] with the full
+    /// [`TaskBinding`] returned by [`Self::create_video_task_routed`].
+    #[deprecated(
+        since = "0.3.0",
+        note = "use record_task_binding with create_video_task_routed for correct multi-channel affinity"
+    )]
     pub fn record_task_key(&self, task_id: &str, key_idx: usize) {
-        match self.task_keys.write() {
+        let model_alias = self
+            .routing
+            .primary_target(RouteKind::VideoGeneration)
+            .map_or_else(|_| "video".to_string(), |target| target.model_alias.clone());
+        self.record_task_binding(
+            task_id,
+            TaskBinding {
+                channel_idx: 0,
+                key_idx,
+                model_alias,
+            },
+        );
+    }
+
+    /// Record full channel/key affinity for an asynchronous video task.
+    pub fn record_task_binding(&self, task_id: &str, binding: TaskBinding) {
+        match self.task_bindings.write() {
             Ok(mut map) => {
-                map.insert(task_id.to_string(), key_idx);
+                let channel_idx = binding.channel_idx;
+                let key_idx = binding.key_idx;
+                let model_alias = binding.model_alias.clone();
+                map.insert(task_id.to_string(), binding);
                 tracing::debug!(
                     task_id,
+                    channel_idx,
                     key_idx,
+                    model_alias,
                     tracked_tasks = map.len(),
-                    "recorded video task key affinity"
+                    "recorded video task channel/key affinity"
                 );
             }
-            // RwLock poisoned: a panic happened while holding the lock. Record
-            // nothing and log loudly — every subsequent get_video_task for this
-            // task will fail with the affinity error, so operators need a
-            // breadcrumb explaining why.
             Err(_) => {
                 tracing::error!(
                     task_id,
-                    key_idx,
-                    "task_keys RwLock poisoned; affinity recording disabled"
+                    channel_idx = binding.channel_idx,
+                    key_idx = binding.key_idx,
+                    "task_bindings RwLock poisoned; affinity recording disabled"
                 );
             }
         }
     }
 
     /// Look up the key index bound to `task_id`, if any.
-    ///
-    /// Returns `None` for tasks created by a previous server session or by
-    /// external tools; callers should treat this as "unknown task" rather than
-    /// silently picking a random key (which Agnes would reject as a possible
-    /// key leak).
     #[must_use]
     pub fn key_index_for_task(&self, task_id: &str) -> Option<usize> {
-        self.task_keys.read().ok()?.get(task_id).copied()
+        self.task_binding_for_task(task_id)
+            .map(|binding| binding.key_idx)
     }
 
-    /// Whether the key at `key_idx` is currently usable (cooldown expired
-    /// or never set).
+    /// Look up the full binding for a task created in this process.
+    #[must_use]
+    pub fn task_binding_for_task(&self, task_id: &str) -> Option<TaskBinding> {
+        self.task_bindings.read().ok()?.get(task_id).cloned()
+    }
+
+    #[cfg(test)]
     fn key_available(&self, key_idx: usize) -> bool {
-        self.key_health
+        self.channel_key_available(0, key_idx)
+    }
+
+    fn channel_key_available(&self, channel_idx: usize, key_idx: usize) -> bool {
+        self.channel_runtime[channel_idx]
+            .key_health
             .get(key_idx)
             .is_some_and(KeyHealth::is_available)
     }
 
-    /// Cool down the key at `key_idx` for `secs` seconds.
+    #[cfg(test)]
     fn mark_key_cooldown(&self, key_idx: usize, secs: u64) {
-        if let Some(health) = self.key_health.get(key_idx) {
+        self.mark_channel_key_cooldown(0, key_idx, secs);
+    }
+
+    #[cfg(test)]
+    fn mark_channel_key_cooldown(&self, channel_idx: usize, key_idx: usize, secs: u64) {
+        self.mark_channel_key_cooldown_class(channel_idx, key_idx, secs, None);
+    }
+
+    fn mark_channel_key_cooldown_class(
+        &self,
+        channel_idx: usize,
+        key_idx: usize,
+        secs: u64,
+        class: Option<FallbackClass>,
+    ) {
+        if let Some(health) = self.channel_runtime[channel_idx].key_health.get(key_idx) {
             let until_unix = unix_now().saturating_add(secs);
             health.cooldown_until.store(until_unix, Ordering::Relaxed);
+            if let Some(class) = class {
+                health
+                    .cooldown_class
+                    .store(encode_cooldown_class(class), Ordering::Relaxed);
+            }
             tracing::warn!(
+                channel = %self.routing.channels[channel_idx].id,
                 key_idx,
                 cooldown_secs = secs,
+                cooldown_class = ?class,
                 available_again_unix = until_unix,
                 "API key cooled down due to rate-limit / auth failure"
             );
         }
     }
 
-    /// Seconds remaining on the cooldown for `key_idx`, or `0` if available.
+    #[cfg(test)]
     fn key_cooldown_remaining(&self, key_idx: usize) -> u64 {
-        self.key_health
+        self.channel_key_cooldown_remaining(0, key_idx)
+    }
+
+    fn channel_key_cooldown_remaining(&self, channel_idx: usize, key_idx: usize) -> u64 {
+        self.channel_runtime[channel_idx]
+            .key_health
             .get(key_idx)
             .map_or(0, KeyHealth::secs_remaining)
     }
 
-    /// Pick the next round-robin key index, skipping keys currently in
-    /// cooldown. If every key is cooled down, falls back to the next
-    /// round-robin index anyway — the caller will likely fail and cool down
-    /// further, which surfaces a clear error to the user.
+    #[cfg(test)]
     fn select_healthy_key_idx(&self) -> usize {
-        let n = self.api_keys.len();
-        let start = self.next_key.fetch_add(1, Ordering::Relaxed) % n;
+        self.select_healthy_channel_key_idx(0)
+    }
+
+    fn select_healthy_channel_key_idx(&self, channel_idx: usize) -> usize {
+        let n = self.routing.channels[channel_idx].api_keys.len();
+        let start = self.channel_runtime[channel_idx]
+            .next_key
+            .fetch_add(1, Ordering::Relaxed)
+            % n;
         for offset in 0..n {
             let idx = (start + offset) % n;
-            if self.key_available(idx) {
+            if self.channel_key_available(channel_idx, idx) {
                 return idx;
             }
         }
-        // All keys in cooldown; return the next round-robin position so the
-        // call still attempts (and likely fails with a clear cooldown error).
         start
     }
 
     /// The configured chat/text model identifier.
     #[must_use]
     pub fn text_model(&self) -> &str {
-        &self.model_text
+        &self
+            .routing
+            .primary_target(RouteKind::ImageRecognition)
+            .expect("validated routing always has image-recognition route")
+            .upstream_model_name
     }
 
     /// The configured image model identifier.
     #[must_use]
     pub fn image_model(&self) -> &str {
-        &self.model_image
+        &self
+            .routing
+            .primary_target(RouteKind::ImageGeneration)
+            .expect("validated routing always has image-generation route")
+            .upstream_model_name
     }
 
     /// The configured video model identifier.
     #[must_use]
     pub fn video_model(&self) -> &str {
-        &self.model_video
+        &self
+            .routing
+            .primary_target(RouteKind::VideoGeneration)
+            .expect("validated routing always has video-generation route")
+            .upstream_model_name
     }
 
-    /// Issue an authenticated request using the next healthy round-robin key,
-    /// with automatic retry across keys on HTTP 429/401/403.
+    /// Issue a request through the image-recognition route.
     ///
-    /// Thin wrapper around [`Self::request_with_retry`] that discards the
-    /// `key_idx` actually used (callers that need it, like video task
-    /// creation, should call [`Self::request_with_retry`] directly).
+    /// # Deprecation
     ///
-    /// # Errors
-    ///
-    /// Returns an error on network failure, non-2xx status, or a response body
-    /// that is not a JSON object.
+    /// This method was previously a generic request entry point but now
+    /// routes through `RouteKind::ImageRecognition` and the routing layer
+    /// overwrites the `model` field. For explicit route control, use
+    /// [`Self::chat_completions_for`] or [`Self::images_generations_routed`].
+    #[deprecated(
+        since = "0.3.0",
+        note = "use chat_completions_for or images_generations_routed for explicit route control"
+    )]
     pub async fn request_json(
         &self,
         method: Method,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let (value, _key_idx) = self.request_with_retry(method, path, body, None).await?;
-        Ok(value)
+        self.request_routed(RouteKind::ImageRecognition, method, path, body)
+            .await
+            .map(|response| response.value)
     }
 
-    /// Issue an authenticated request with multi-key retry and cooldown.
-    ///
-    /// Behaviour:
-    /// - `fixed_key_idx = Some(idx)` (affinity case, e.g. video task status):
-    ///   only that key is used, no retry, even if it is currently in cooldown.
-    ///   The request is attempted once anyway — switching keys would break
-    ///   Agnes task ownership and look like a key leak to the server, so a
-    ///   cooled affinity key is preferable to a wrong-key request. If it
-    ///   returns 429/401/403, the key is cooled down further and the error is
-    ///   surfaced.
-    /// - `fixed_key_idx = None` (round-robin case): up to
-    ///   `min(api_keys.len(), MAX_RETRY_ATTEMPTS)` attempts, skipping keys
-    ///   that are currently in cooldown. On 429, the key is cooled down for
-    ///   `rate_limit_cooldown_secs`; on 401/403, for `auth_cooldown_secs`.
-    ///   Other errors (network, other 4xx, 5xx, JSON parse) fail fast — they
-    ///   are not caused by the key.
-    ///
-    /// Returns the parsed response together with the index of the key that
-    /// actually served the request (so callers like `create_video_task` can
-    /// record affinity correctly even after a retry).
-    ///
-    /// # Errors
-    ///
-    /// See [`request_json_with_key_idx`](Self::request_json_with_key_idx).
-    async fn request_with_retry(
+    async fn request_routed(
         &self,
+        route_kind: RouteKind,
         method: Method,
         path: &str,
         body: Option<&serde_json::Value>,
-        fixed_key_idx: Option<usize>,
-    ) -> Result<(serde_json::Value, usize)> {
-        // Affinity-bound path: single key, no retry.
-        if let Some(key_idx) = fixed_key_idx {
-            let remaining = self.key_cooldown_remaining(key_idx);
-            if remaining > 0 {
-                tracing::warn!(
-                    key_idx,
-                    cooldown_remaining_secs = remaining,
-                    "affinity-bound key is in cooldown; attempting once anyway (no fallback)"
-                );
+    ) -> Result<RoutedResponse<serde_json::Value>> {
+        let route = self.routing.route(route_kind)?;
+        let mut summaries = Vec::new();
+
+        for (target_ordinal, target) in route.targets.iter().enumerate() {
+            let channel = &self.routing.channels[target.channel_idx];
+            let effective_body = body
+                .map(|value| {
+                    inject_model(value, &target.upstream_model_name).map_err(|error| {
+                        Error::config(format!(
+                            "route {} target {}.{} request preparation failed: {error}",
+                            route_kind.as_str(),
+                            channel.id,
+                            target.model_alias
+                        ))
+                    })
+                })
+                .transpose()?;
+            tracing::debug!(
+                route = route_kind.as_str(),
+                channel = %channel.id,
+                model_alias = %target.model_alias,
+                target_ordinal,
+                "attempting upstream route target"
+            );
+            match self
+                .request_target(
+                    target.channel_idx,
+                    method.clone(),
+                    path,
+                    effective_body.as_ref(),
+                )
+                .await
+            {
+                Ok((value, key_idx)) => {
+                    return Ok(RoutedResponse {
+                        value,
+                        served_by: ServedBy {
+                            route: route_kind,
+                            channel_id: channel.id.clone(),
+                            channel_idx: target.channel_idx,
+                            model_alias: target.model_alias.clone(),
+                            upstream_model_name: target.upstream_model_name.clone(),
+                            key_index: key_idx,
+                            target_ordinal,
+                        },
+                    });
+                }
+                Err(failure) => {
+                    let failure = self.sanitize_failure(failure);
+                    let class = failure.class;
+                    let can_fallback = class.is_some_and(|value| route.allows(value));
+                    summaries.push(AttemptSummary {
+                        channel_id: channel.id.clone(),
+                        model_alias: target.model_alias.clone(),
+                        reason: failure.reason,
+                        message: failure.error.to_string(),
+                    });
+                    if !can_fallback || target_ordinal + 1 == route.targets.len() {
+                        return if route.targets.len() == 1 {
+                            Err(failure.error)
+                        } else {
+                            Err(route_exhausted_error(route_kind, &summaries))
+                        };
+                    }
+                    tracing::warn!(
+                        route = route_kind.as_str(),
+                        channel = %channel.id,
+                        model_alias = %target.model_alias,
+                        target_ordinal,
+                        failure_class = ?class,
+                        "upstream target failed; trying configured fallback"
+                    );
+                }
             }
-            let value = self
-                .request_json_with_key_idx(method, path, body, key_idx)
-                .await?;
-            return Ok((value, key_idx));
         }
 
-        // Round-robin path: try up to `cap` *healthy* keys (skipping cooled-down
-        // ones does NOT consume the attempt budget). We iterate the whole pool
-        // once if needed, counting only actual requests so transiently-cooled
-        // keys don't starve the retry budget.
-        let n = self.api_keys.len();
-        let cap = n.min(Self::MAX_RETRY_ATTEMPTS);
-        let start_idx = self.select_healthy_key_idx();
+        Err(Error::config(format!(
+            "routing route {} has no targets",
+            route_kind.as_str()
+        )))
+    }
 
+    async fn request_target(
+        &self,
+        channel_idx: usize,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> std::result::Result<(serde_json::Value, usize), AttemptFailure> {
+        let channel = &self.routing.channels[channel_idx];
+        let key_count = channel.api_keys.len();
+        let cap = key_count.min(channel.max_key_attempts);
+        let start_idx = self.select_healthy_channel_key_idx(channel_idx);
         let mut attempts_made = 0usize;
-        let mut last_error: Option<Error> = None;
-        for offset in 0..n {
+        let mut last_failure = None;
+
+        for offset in 0..key_count {
             if attempts_made >= cap {
                 break;
             }
-            let key_idx = (start_idx + offset) % n;
-            if !self.key_available(key_idx) {
-                // Skip cooled-down keys without consuming the budget.
+            let key_idx = (start_idx + offset) % key_count;
+            if !self.channel_key_available(channel_idx, key_idx) {
                 continue;
             }
             attempts_made += 1;
             match self
-                .request_json_with_key_idx(method.clone(), path, body, key_idx)
+                .request_once(channel_idx, method.clone(), path, body, key_idx)
                 .await
             {
                 Ok(value) => return Ok((value, key_idx)),
-                Err(Error::ApiStatus { status, message }) if matches!(status, 429 | 401 | 403) => {
-                    let cooldown = if status == 429 {
-                        self.rate_limit_cooldown_secs
+                Err(failure)
+                    if matches!(
+                        failure.class,
+                        Some(FallbackClass::Auth | FallbackClass::RateLimit)
+                    ) =>
+                {
+                    let cooldown = if failure.class == Some(FallbackClass::RateLimit) {
+                        channel.rate_limit_cooldown_secs
                     } else {
-                        self.auth_cooldown_secs
+                        channel.auth_cooldown_secs
                     };
-                    tracing::warn!(
+                    self.mark_channel_key_cooldown_class(
+                        channel_idx,
                         key_idx,
-                        http_status = status,
-                        cooldown_secs = cooldown,
-                        "API key rejected; cooling down and trying next key"
+                        cooldown,
+                        failure.class,
                     );
-                    self.mark_key_cooldown(key_idx, cooldown);
-                    last_error = Some(Error::ApiStatus { status, message });
+                    last_failure = Some(failure);
                 }
-                Err(other) => return Err(other),
+                Err(failure) => return Err(failure),
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            Error::api(format!(
-                "all {n} API keys are in cooldown; wait and retry, or add more keys"
-            ))
+        Err(last_failure.unwrap_or_else(|| {
+            // All keys were already in cooldown from previous requests.
+            // Inherit the first non-None cooldown class so the route policy
+            // can decide whether to advance to the next target.
+            let inherited_class = self.channel_runtime[channel_idx]
+                .key_health
+                .iter()
+                .find_map(KeyHealth::cooldown_class);
+            let reason = inherited_class.map_or("key_pool_unavailable", fallback_class_name);
+            AttemptFailure {
+                error: Error::api(format!(
+                    "all {key_count} API keys for channel {} are in cooldown; wait and retry, or add more keys",
+                    channel.id
+                )),
+                class: inherited_class,
+                reason,
+            }
         }))
     }
 
-    /// Issue an authenticated request pinned to a specific key in the pool.
-    ///
-    /// Used internally for video task affinity: creation picks a key via
-    /// [`Self::select_healthy_key_idx`], then status queries are pinned to the
-    /// same index via [`Self::record_task_key`] / [`Self::key_index_for_task`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on network failure, non-2xx status, or a response body
-    /// that is not a JSON object.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `key_idx` is out of range for the pool — prevented by all
-    /// call sites in this file, which only pass indices from
-    /// [`Self::select_healthy_key_idx`] or [`Self::key_index_for_task`].
-    async fn request_json_with_key_idx(
+    async fn request_once(
         &self,
+        channel_idx: usize,
         method: Method,
         path: &str,
         body: Option<&serde_json::Value>,
         key_idx: usize,
-    ) -> Result<serde_json::Value> {
-        let url = format!("{}{path}", self.base_url);
-        let api_key = self
-            .api_keys
-            .get(key_idx)
-            .expect("key_idx is always within the api_keys pool");
-        tracing::debug!(%url, ?method, key_idx, "agnes request");
+    ) -> std::result::Result<serde_json::Value, AttemptFailure> {
+        let channel = &self.routing.channels[channel_idx];
+        let runtime = &self.channel_runtime[channel_idx];
+        let url = format!("{}{path}", channel.base_url);
+        let api_key = channel.api_keys[key_idx].expose_secret();
+        tracing::debug!(
+            %url,
+            ?method,
+            channel = %channel.id,
+            key_idx,
+            "agnes request"
+        );
 
-        let mut req = self.http.request(method.clone(), &url).bearer_auth(api_key);
+        let mut req = runtime.http.request(method, &url).bearer_auth(api_key);
         if let Some(json) = body {
             req = req.json(json);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| Error::http(format!("request to {url} failed: {e}")))?;
-
-        let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| Error::http(format!("failed to read response body: {e}")))?;
-
-        if !status.is_success() {
-            return Err(api_error(status.as_u16(), &text));
-        }
-
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            Error::api(format!(
-                "expected JSON response, got: {}",
-                truncate(&text, 300)
-            ))
+        let response = req.send().await.map_err(|error| {
+            let (class, reason) = if error.is_timeout() {
+                (Some(FallbackClass::Timeout), "timeout")
+            } else if error.is_connect() {
+                (Some(FallbackClass::Connect), "connect")
+            } else {
+                (
+                    Some(FallbackClass::AmbiguousTransport),
+                    "ambiguous_transport",
+                )
+            };
+            AttemptFailure {
+                error: Error::http(format!("request to {url} failed: {error}")),
+                class,
+                reason,
+            }
         })?;
 
-        // Surface a top-level API error object even on a 2xx response.
+        let status = response.status();
+        let text = response.text().await.map_err(|error| {
+            // If we already know the HTTP status was non-success, classify
+            // based on that instead of losing it as ambiguous transport.
+            let class = if status.is_success() {
+                Some(FallbackClass::AmbiguousTransport)
+            } else {
+                classify_status(status.as_u16())
+            };
+            AttemptFailure {
+                error: Error::http(format!("failed to read response body from {url}: {error}")),
+                class,
+                reason: class.map_or("ambiguous_transport", fallback_class_name),
+            }
+        })?;
+
+        if !status.is_success() {
+            let class = classify_status(status.as_u16());
+            return Err(AttemptFailure {
+                error: api_error(status.as_u16(), &text),
+                class,
+                reason: class.map_or("client_error", fallback_class_name),
+            });
+        }
+
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| AttemptFailure {
+            error: Error::api(format!(
+                "expected JSON response, got: {}",
+                truncate(&text, 300)
+            )),
+            class: None,
+            reason: "decode_error",
+        })?;
+
         if let Some(msg) = extract_error_message(&value) {
-            return Err(Error::api(msg));
+            return Err(AttemptFailure {
+                error: Error::api(msg),
+                class: None,
+                reason: "protocol_error",
+            });
         }
         Ok(value)
     }
@@ -433,7 +657,23 @@ impl AgnesClient {
     ///
     /// See [`request_json`](Self::request_json).
     pub async fn chat_completions(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
-        self.request_json(Method::POST, "/v1/chat/completions", Some(body))
+        self.chat_completions_for(RouteKind::ImageRecognition, body)
+            .await
+            .map(|response| response.value)
+    }
+
+    /// POST chat completions through a specific chat-compatible route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the route is missing or every eligible target
+    /// fails.
+    pub async fn chat_completions_for(
+        &self,
+        route: RouteKind,
+        body: &serde_json::Value,
+    ) -> Result<RoutedResponse<serde_json::Value>> {
+        self.request_routed(route, Method::POST, route.endpoint_path(), Some(body))
             .await
     }
 
@@ -443,32 +683,86 @@ impl AgnesClient {
     ///
     /// See [`request_json`](Self::request_json).
     pub async fn images_generations(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
-        self.request_json(Method::POST, "/v1/images/generations", Some(body))
+        self.images_generations_routed(body)
             .await
+            .map(|response| response.value)
+    }
+
+    /// POST image generation through its configured route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when all eligible targets fail.
+    pub async fn images_generations_routed(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<RoutedResponse<serde_json::Value>> {
+        self.request_routed(
+            RouteKind::ImageGeneration,
+            Method::POST,
+            RouteKind::ImageGeneration.endpoint_path(),
+            Some(body),
+        )
+        .await
     }
 
     /// POST `/v1/videos` (create an async video task).
     ///
-    /// Returns the parsed response along with the index of the key used to
-    /// create it. Callers should extract the `task_id` from the response and
-    /// pass it together with the returned key index to
-    /// [`Self::record_task_key`] so that subsequent status queries are pinned
-    /// to the same key (Agnes requires this).
+    /// Create a video task, returning only the key index.
+    ///
+    /// # Deprecation
+    ///
+    /// This method discards the channel index from the binding, making it
+    /// unsafe in routing mode where the task may have been created by a
+    /// non-primary channel. Use [`Self::create_video_task_routed`] which
+    /// returns the full [`TaskBinding`].
     ///
     /// # Errors
     ///
-    /// See [`request_json_with_key_idx`](Self::request_json_with_key_idx).
+    /// Returns an error when all eligible video targets fail.
+    #[deprecated(
+        since = "0.3.0",
+        note = "use create_video_task_routed for correct multi-channel affinity"
+    )]
     pub async fn create_video_task(
         &self,
         body: &serde_json::Value,
     ) -> Result<(serde_json::Value, usize)> {
-        // No fixed key: the retry layer picks a healthy key and may rotate
-        // on 429/401/403. The key actually used is returned so the caller can
-        // record affinity for subsequent status queries.
-        let (response, key_idx) = self
-            .request_with_retry(Method::POST, "/v1/videos", Some(body), None)
+        let (response, binding) = self.create_video_task_routed(body).await?;
+        Ok((response, binding.key_idx))
+    }
+
+    /// Create a video task and return its complete upstream affinity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when all eligible video targets fail.
+    pub async fn create_video_task_routed(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(serde_json::Value, TaskBinding)> {
+        let response = self
+            .request_routed(
+                RouteKind::VideoGeneration,
+                Method::POST,
+                RouteKind::VideoGeneration.endpoint_path(),
+                Some(body),
+            )
             .await?;
-        Ok((response, key_idx))
+        let target = self
+            .routing
+            .route(RouteKind::VideoGeneration)?
+            .targets
+            .get(response.served_by.target_ordinal)
+            .expect("served target ordinal originates from this route");
+        Ok((
+            response.value,
+            TaskBinding {
+                channel_idx: target.channel_idx,
+                key_idx: response.served_by.key_index,
+                model_alias: response.served_by.model_alias,
+            },
+        ))
     }
 
     /// GET `/v1/videos/{task_id}` (retrieve a video task).
@@ -482,34 +776,65 @@ impl AgnesClient {
     /// # Errors
     ///
     /// Returns a configuration error if the task was not created by this
-    /// session. See [`request_json_with_key_idx`](Self::request_json_with_key_idx)
-    /// for transport errors.
+    /// session. Transport errors from the pinned request are returned directly.
     pub async fn get_video_task(&self, task_id: &str) -> Result<serde_json::Value> {
-        let key_idx = self.key_index_for_task(task_id).ok_or_else(|| {
+        let binding = self.task_binding_for_task(task_id).ok_or_else(|| {
             Error::config(format!(
-                "video task '{task_id}' was not created by this server session;                  Agnes ties task ownership to the creating API key, so its key cannot be                  determined. Re-create the task via agnes_generate_video, or query it from                  the original session."
+                "video task '{task_id}' was not created by this server session; Agnes ties task ownership to the creating channel and API key, so its affinity cannot be determined. Re-create the task via agnes_generate_video, or query it from the original session."
             ))
         })?;
         let path = urlencoding::encode(task_id);
         let path = format!("/v1/videos/{path}");
-        // Pinned to the bound key (Some(key_idx)) — no retry on a different key,
-        // because Agnes would treat that as a possible key leak.
-        let (response, _used_idx) = self
-            .request_with_retry(Method::GET, &path, None, Some(key_idx))
-            .await?;
-        Ok(response)
+        let remaining = self.channel_key_cooldown_remaining(binding.channel_idx, binding.key_idx);
+        if remaining > 0 {
+            tracing::warn!(
+                channel = %self.routing.channels[binding.channel_idx].id,
+                key_idx = binding.key_idx,
+                cooldown_remaining_secs = remaining,
+                "affinity-bound key is in cooldown; attempting once anyway (no fallback)"
+            );
+        }
+        self.request_once(
+            binding.channel_idx,
+            Method::GET,
+            &path,
+            None,
+            binding.key_idx,
+        )
+        .await
+        .map_err(|failure| self.sanitize_failure(failure).error)
     }
 
-    /// Download a URL to a local file. Returns the absolute path written.
+    /// Download a URL using the first channel's HTTP client.
     ///
-    /// Reuses the configured HTTP client (timeouts, user agent). Creates the
-    /// parent directory if it does not exist.
+    /// # Deprecation
+    ///
+    /// In routing mode, prefer [`Self::download_url_for`] with the channel
+    /// index from [`ServedBy`] so the correct channel's timeout is used.
+    #[deprecated(
+        since = "0.3.0",
+        note = "use download_url_for with the serving channel index"
+    )]
+    pub async fn download_url(&self, url: &str, dest: &Path) -> Result<PathBuf> {
+        self.download_url_for(url, dest, 0).await
+    }
+
+    /// Download a URL to a local file using a specific channel's HTTP client.
+    ///
+    /// Uses the channel at `channel_idx` (typically from [`ServedBy`]) for its
+    /// timeout and user agent. Creates the parent directory if it does not
+    /// exist.
     ///
     /// # Errors
     ///
     /// Returns an error if the URL is not `http(s)://`, the request fails, the
     /// status is not 2xx, or the file cannot be written.
-    pub async fn download_url(&self, url: &str, dest: &Path) -> Result<PathBuf> {
+    pub async fn download_url_for(
+        &self,
+        url: &str,
+        dest: &Path,
+        channel_idx: usize,
+    ) -> Result<PathBuf> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err(Error::config(format!(
                 "download_url requires an http(s) URL, got: {url}"
@@ -523,6 +848,9 @@ impl AgnesClient {
             }
         }
         let response = self
+            .channel_runtime
+            .get(channel_idx)
+            .ok_or_else(|| Error::config(format!("channel index {channel_idx} out of range")))?
             .http
             .get(url)
             .send()
@@ -545,6 +873,97 @@ impl AgnesClient {
             Error::config(format!("failed to canonicalize {}: {e}", dest.display()))
         })?;
         Ok(abs)
+    }
+
+    fn sanitize_failure(&self, failure: AttemptFailure) -> AttemptFailure {
+        AttemptFailure {
+            error: redact_error(failure.error, &self.routing),
+            class: failure.class,
+            reason: failure.reason,
+        }
+    }
+}
+
+fn inject_model(body: &serde_json::Value, model: &str) -> Result<serde_json::Value> {
+    let mut effective = body.clone();
+    let object = effective
+        .as_object_mut()
+        .ok_or_else(|| Error::config("upstream JSON request body must be an object"))?;
+    object.insert(
+        "model".to_string(),
+        serde_json::Value::String(model.to_string()),
+    );
+    Ok(effective)
+}
+
+const fn classify_status(status: u16) -> Option<FallbackClass> {
+    match status {
+        401 | 403 => Some(FallbackClass::Auth),
+        429 => Some(FallbackClass::RateLimit),
+        500..=599 => Some(FallbackClass::ServerError),
+        _ => None,
+    }
+}
+
+fn route_exhausted_error(route: RouteKind, attempts: &[AttemptSummary]) -> Error {
+    let details = attempts
+        .iter()
+        .map(|attempt| {
+            format!(
+                "{}.{} ({}): {}",
+                attempt.channel_id,
+                attempt.model_alias,
+                attempt.reason,
+                truncate(&attempt.message, 300)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Error::api(format!(
+        "routing route {} exhausted {} target(s): {details}",
+        route.as_str(),
+        attempts.len()
+    ))
+}
+
+const fn fallback_class_name(class: FallbackClass) -> &'static str {
+    match class {
+        FallbackClass::Auth => "auth",
+        FallbackClass::RateLimit => "rate_limit",
+        FallbackClass::Connect => "connect",
+        FallbackClass::ServerError => "server_error",
+        FallbackClass::Timeout => "timeout",
+        FallbackClass::AmbiguousTransport => "ambiguous_transport",
+    }
+}
+
+fn redact_error(error: Error, routing: &ResolvedRoutingConfig) -> Error {
+    let redact = |message: String| {
+        routing.channels.iter().fold(message, |message, channel| {
+            channel.api_keys.iter().fold(message, |message, key| {
+                message.replace(key.expose_secret(), "[REDACTED]")
+            })
+        })
+    };
+
+    match error {
+        Error::Config(message) => Error::Config(redact(message)),
+        Error::Api(message) => Error::Api(redact(message)),
+        Error::ApiStatus { status, message } => Error::ApiStatus {
+            status,
+            message: redact(message),
+        },
+        Error::Http(message) => Error::Http(redact(message)),
+        Error::Json(message) => Error::Json(redact(message)),
+        Error::Initialization { context, message } => Error::Initialization {
+            context: redact(context),
+            message: redact(message),
+        },
+        Error::Mcp { context, message } => Error::Mcp {
+            context: redact(context),
+            message: redact(message),
+        },
+        Error::Other(error) => Error::Other(anyhow::anyhow!(redact(error.to_string()))),
     }
 }
 
@@ -588,10 +1007,12 @@ fn extract_error_message(value: &serde_json::Value) -> Option<String> {
 
 /// Truncate a string to `max` characters, appending an ellipsis.
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    if s.chars().count() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max])
+        let mut truncated = s.chars().take(max).collect::<String>();
+        truncated.push('…');
+        truncated
     }
 }
 
@@ -740,8 +1161,227 @@ pub fn extract_video_url(response: &serde_json::Value) -> Option<String> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
+    use crate::tools::Tool;
+    use rust_mcp_sdk::schema::{CallToolResult, ContentBlock};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone)]
+    struct MockReply {
+        status: &'static str,
+        body: &'static str,
+        declared_length: Option<usize>,
+        delay: Duration,
+    }
+
+    impl MockReply {
+        fn json(status: &'static str, body: &'static str) -> Self {
+            Self {
+                status,
+                body,
+                declared_length: None,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn delayed(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+
+        fn truncated(mut self, declared_length: usize) -> Self {
+            self.declared_length = Some(declared_length);
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedRequest {
+        path: String,
+        authorization: Option<String>,
+        body: serde_json::Value,
+    }
+
+    async fn spawn_mock_server(
+        replies: Vec<MockReply>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<CapturedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        assert!(!replies.is_empty());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock address");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_server = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            let mut reply_index = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some(request) = read_request(&mut socket).await else {
+                    continue;
+                };
+                captured_for_server
+                    .lock()
+                    .expect("capture lock")
+                    .push(request);
+                let reply = replies
+                    .get(reply_index)
+                    .unwrap_or_else(|| replies.last().expect("nonempty replies"))
+                    .clone();
+                reply_index = reply_index.saturating_add(1);
+                if !reply.delay.is_zero() {
+                    tokio::time::sleep(reply.delay).await;
+                }
+                let declared_length = reply.declared_length.unwrap_or(reply.body.len());
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: \
+                     {declared_length}\r\nConnection: close\r\n\r\n{}",
+                    reply.status, reply.body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{address}"), captured, server)
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<CapturedRequest> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let (header_end, content_length) = loop {
+            let read = socket.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if let Some(header_end) = find_header_end(&bytes) {
+                let header = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or(0);
+                break (header_end, content_length);
+            }
+        };
+        let total_length = header_end + 4 + content_length;
+        while bytes.len() < total_length {
+            let read = socket.read(&mut buffer).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+
+        let header = String::from_utf8_lossy(&bytes[..header_end]);
+        let mut lines = header.lines();
+        let path = lines
+            .next()?
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let authorization = lines.find_map(|line| {
+            line.split_once(':').and_then(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_string())
+            })
+        });
+        let body_bytes = bytes.get(header_end + 4..total_length).unwrap_or_default();
+        let body = if body_bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null)
+        };
+        Some(CapturedRequest {
+            path,
+            authorization,
+            body,
+        })
+    }
+
+    fn find_header_end(bytes: &[u8]) -> Option<usize> {
+        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+    }
+
+    fn quoted_keys(keys: &[&str]) -> String {
+        keys.iter()
+            .map(|key| format!("{key:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn routed_app(
+        primary_url: &str,
+        primary_keys: &[&str],
+        backup_url: &str,
+        backup_keys: &[&str],
+        fallback_on: &str,
+        allow_ambiguous_transport: bool,
+        request_timeout_secs: u64,
+    ) -> AppConfig {
+        let toml = format!(
+            r#"
+[routing.fallback]
+on = [{fallback_on}]
+allow_ambiguous_transport = {allow_ambiguous_transport}
+
+[routing.channels.primary]
+base_url = {primary_url:?}
+api_keys = [{primary_keys}]
+request_timeout_secs = {request_timeout_secs}
+
+[routing.channels.primary.models.all]
+name = "primary-model"
+capabilities = ["chat", "vision", "image_generation", "video_generation"]
+
+[routing.channels.backup]
+base_url = {backup_url:?}
+api_keys = [{backup_keys}]
+request_timeout_secs = {request_timeout_secs}
+
+[routing.channels.backup.models.all]
+name = "backup-model"
+capabilities = ["chat", "vision", "image_generation", "video_generation"]
+
+[routing.routes.image_recognition]
+targets = ["primary.all", "backup.all"]
+
+[routing.routes.prompt_enhancement]
+targets = ["primary.all", "backup.all"]
+
+[routing.routes.image_generation]
+targets = ["primary.all", "backup.all"]
+
+[routing.routes.video_generation]
+targets = ["primary.all", "backup.all"]
+"#,
+            primary_keys = quoted_keys(primary_keys),
+            backup_keys = quoted_keys(backup_keys),
+        );
+        let config = AppConfig::from_toml_str(&toml).expect("routing app config");
+        config.validate().expect("valid routing app config");
+        config
+    }
+
+    fn tool_result_text(result: &CallToolResult) -> &str {
+        match result.content.first().expect("tool text content") {
+            ContentBlock::TextContent(content) => &content.text,
+            _ => panic!("expected text tool content"),
+        }
+    }
 
     #[test]
     fn extract_chat_text_works() {
@@ -818,6 +1458,515 @@ mod tests {
         assert!(extract_error_message(&v).is_none());
         let v = serde_json::json!({"error": "rate limited"});
         assert_eq!(extract_error_message(&v).as_deref(), Some("rate limited"));
+    }
+
+    #[test]
+    fn status_failure_classification_is_structured() {
+        assert_eq!(classify_status(401), Some(FallbackClass::Auth));
+        assert_eq!(classify_status(403), Some(FallbackClass::Auth));
+        assert_eq!(classify_status(429), Some(FallbackClass::RateLimit));
+        assert_eq!(classify_status(503), Some(FallbackClass::ServerError));
+        assert_eq!(classify_status(400), None);
+    }
+
+    #[test]
+    fn model_injection_overrides_caller_value() {
+        let body = serde_json::json!({"model": "caller-model", "prompt": "hello"});
+        let effective = inject_model(&body, "routed-model").expect("object body");
+        assert_eq!(effective["model"], "routed-model");
+        assert_eq!(body["model"], "caller-model");
+    }
+
+    #[test]
+    fn truncation_respects_utf8_boundaries() {
+        assert_eq!(truncate("渠道错误详情", 3), "渠道错…");
+    }
+
+    #[test]
+    fn error_redaction_removes_every_key_value() {
+        let cfg = crate::config::AgnesConfig {
+            api_keys: Some(vec![
+                "sk-primary-secret".to_string(),
+                "sk-secondary-secret".to_string(),
+            ]),
+            ..crate::config::AgnesConfig::default()
+        };
+        let routing = ResolvedRoutingConfig::from_legacy(&cfg).expect("legacy routing");
+        let error = Error::api_status(
+            503,
+            "upstream echoed sk-primary-secret and sk-secondary-secret",
+        );
+        let redacted = redact_error(error, &routing).to_string();
+        assert!(!redacted.contains("sk-primary-secret"));
+        assert!(!redacted.contains("sk-secondary-secret"));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_switches_url_key_and_model_atomically() {
+        let (primary_url, primary_requests, primary_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"primary unavailable"}}"#,
+            )])
+            .await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"backup ok"}}]}"#,
+            )])
+            .await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-key"],
+            r#""auth", "rate_limit", "connect", "server_error""#,
+            false,
+            5,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+
+        let response = client
+            .chat_completions_for(
+                RouteKind::ImageRecognition,
+                &serde_json::json!({
+                    "model": "caller-must-not-win",
+                    "messages": [{"role": "user", "content": "hello"}],
+                }),
+            )
+            .await
+            .expect("backup response");
+
+        assert_eq!(response.served_by.channel_id, "backup");
+        assert_eq!(response.served_by.upstream_model_name, "backup-model");
+        assert_eq!(response.served_by.target_ordinal, 1);
+
+        let primary = primary_requests.lock().expect("primary requests");
+        let backup = backup_requests.lock().expect("backup requests");
+        assert_eq!(primary.len(), 1);
+        assert_eq!(backup.len(), 1);
+        assert_eq!(
+            primary[0].authorization.as_deref(),
+            Some("Bearer primary-key")
+        );
+        assert_eq!(primary[0].body["model"], "primary-model");
+        assert_eq!(
+            backup[0].authorization.as_deref(),
+            Some("Bearer backup-key")
+        );
+        assert_eq!(backup[0].body["model"], "backup-model");
+        drop(primary);
+        drop(backup);
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn key_pool_exhaustion_triggers_cross_channel_fallback() {
+        // Pre-cool all primary keys so request_target returns class=RateLimit
+        // (inherited from cooldown state) instead of class=None.
+        let (primary_url, primary_requests, primary_server) =
+            spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json("200 OK", r#"{"backup":true}"#)]).await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-a", "primary-b"],
+            &backup_url,
+            &["backup-key"],
+            "\"auth\", \"rate_limit\", \"connect\", \"server_error\"",
+            false,
+            5,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+
+        // Cool down both primary keys with RateLimit (simulating prior 429s).
+        // BTreeMap sorts "backup" before "primary", so primary is channel 1.
+        let primary_idx = client
+            .routing
+            .channels
+            .iter()
+            .position(|ch| ch.id == "primary")
+            .expect("primary channel exists");
+        client.mark_channel_key_cooldown_class(primary_idx, 0, 600, Some(FallbackClass::RateLimit));
+        client.mark_channel_key_cooldown_class(primary_idx, 1, 600, Some(FallbackClass::RateLimit));
+
+        let response = client
+            .chat_completions_for(
+                RouteKind::ImageRecognition,
+                &serde_json::json!({"messages": []}),
+            )
+            .await
+            .expect("backup should serve after key pool exhaustion");
+
+        assert_eq!(response.served_by.channel_id, "backup");
+        assert_eq!(response.served_by.target_ordinal, 1);
+
+        // Primary should receive zero requests (all keys in cooldown).
+        assert!(primary_requests.lock().expect("primary").is_empty());
+        // Backup should receive exactly one request.
+        assert_eq!(backup_requests.lock().expect("backup").len(), 1);
+
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_channel_keys_exhaust_before_channel_fallback() {
+        let (primary_url, primary_requests, primary_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "429 Too Many Requests",
+                r#"{"error":{"message":"slow down"}}"#,
+            )])
+            .await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-a", "primary-b"],
+            &backup_url,
+            &["backup-key"],
+            r#""auth", "rate_limit", "connect", "server_error""#,
+            false,
+            5,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+
+        client
+            .images_generations_routed(&serde_json::json!({"prompt": "hello"}))
+            .await
+            .expect("backup succeeds");
+
+        let primary = primary_requests.lock().expect("primary requests");
+        let backup = backup_requests.lock().expect("backup requests");
+        assert_eq!(primary.len(), 2);
+        assert_eq!(
+            primary
+                .iter()
+                .map(|request| request.authorization.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("Bearer primary-a"), Some("Bearer primary-b")]
+        );
+        assert!(primary
+            .iter()
+            .all(|request| request.body["model"] == "primary-model"));
+        assert_eq!(backup.len(), 1);
+        assert_eq!(
+            backup[0].authorization.as_deref(),
+            Some("Bearer backup-key")
+        );
+        assert_eq!(backup[0].body["model"], "backup-model");
+        drop(primary);
+        drop(backup);
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_and_decode_failures_do_not_fallback() {
+        for (reply, expected_reason) in [
+            (
+                MockReply::json(
+                    "400 Bad Request",
+                    r#"{"error":{"message":"bad primary-key request"}}"#,
+                ),
+                "client_error",
+            ),
+            (MockReply::json("200 OK", "not-json"), "decode_error"),
+        ] {
+            let (primary_url, primary_requests, primary_server) =
+                spawn_mock_server(vec![reply]).await;
+            let (backup_url, backup_requests, backup_server) =
+                spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+            let config = routed_app(
+                &primary_url,
+                &["primary-key"],
+                &backup_url,
+                &["backup-key"],
+                r#""auth", "rate_limit", "connect", "server_error""#,
+                false,
+                5,
+            );
+            let client = AgnesClient::from_app(&config).expect("routed client");
+
+            let error = client
+                .chat_completions_for(
+                    RouteKind::ImageRecognition,
+                    &serde_json::json!({"messages": []}),
+                )
+                .await
+                .expect_err("primary failure must stop")
+                .to_string();
+
+            assert_eq!(primary_requests.lock().expect("primary").len(), 1);
+            assert!(backup_requests.lock().expect("backup").is_empty());
+            assert!(error.contains("primary.all"));
+            assert!(error.contains(expected_reason));
+            assert!(!error.contains("primary-key"));
+            primary_server.abort();
+            backup_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_requires_explicit_route_policy() {
+        let delayed =
+            MockReply::json("200 OK", r#"{"late":true}"#).delayed(Duration::from_millis(1_500));
+        let (primary_url, primary_requests, primary_server) =
+            spawn_mock_server(vec![delayed.clone()]).await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-key"],
+            r#""auth", "rate_limit", "connect", "server_error""#,
+            false,
+            1,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+        assert!(client
+            .images_generations_routed(&serde_json::json!({"prompt": "hello"}))
+            .await
+            .is_err());
+        assert_eq!(primary_requests.lock().expect("primary").len(), 1);
+        assert!(backup_requests.lock().expect("backup").is_empty());
+        primary_server.abort();
+        backup_server.abort();
+
+        let (primary_url, _, primary_server) = spawn_mock_server(vec![delayed]).await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-key"],
+            r#""timeout""#,
+            false,
+            1,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+        let response = client
+            .images_generations_routed(&serde_json::json!({"prompt": "hello"}))
+            .await
+            .expect("explicit timeout fallback");
+        assert_eq!(response.served_by.channel_id, "backup");
+        assert_eq!(backup_requests.lock().expect("backup").len(), 1);
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_transport_requires_both_policy_gates() {
+        for (allow_ambiguous, expect_backup) in [(false, false), (true, true)] {
+            let (primary_url, primary_requests, primary_server) =
+                spawn_mock_server(vec![MockReply::json("200 OK", "{}").truncated(100)]).await;
+            let (backup_url, backup_requests, backup_server) =
+                spawn_mock_server(vec![MockReply::json("200 OK", r#"{"ok":true}"#)]).await;
+            let config = routed_app(
+                &primary_url,
+                &["primary-key"],
+                &backup_url,
+                &["backup-key"],
+                r#""ambiguous_transport""#,
+                allow_ambiguous,
+                5,
+            );
+            let client = AgnesClient::from_app(&config).expect("routed client");
+            let result = client
+                .chat_completions_for(
+                    RouteKind::ImageRecognition,
+                    &serde_json::json!({"messages": []}),
+                )
+                .await;
+
+            assert_eq!(primary_requests.lock().expect("primary").len(), 1);
+            assert_eq!(
+                backup_requests.lock().expect("backup").len(),
+                usize::from(expect_backup)
+            );
+            assert_eq!(result.is_ok(), expect_backup);
+            primary_server.abort();
+            backup_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn video_status_uses_creating_channel_and_key_without_fallback() {
+        let (primary_url, primary_requests, primary_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"primary unavailable"}}"#,
+            )])
+            .await;
+        let (backup_url, backup_requests, backup_server) = spawn_mock_server(vec![
+            MockReply::json(
+                "429 Too Many Requests",
+                r#"{"error":{"message":"first key limited"}}"#,
+            ),
+            MockReply::json("200 OK", r#"{"id":"task-123","status":"queued"}"#),
+            MockReply::json(
+                "500 Internal Server Error",
+                r#"{"error":{"message":"status unavailable"}}"#,
+            ),
+        ])
+        .await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-a", "backup-b"],
+            r#""auth", "rate_limit", "connect", "server_error""#,
+            false,
+            5,
+        );
+        let client = AgnesClient::from_app(&config).expect("routed client");
+
+        let (created, binding) = client
+            .create_video_task_routed(&serde_json::json!({"prompt": "hello"}))
+            .await
+            .expect("backup creates video");
+        assert_eq!(extract_task_id(&created).as_deref(), Some("task-123"));
+        assert_eq!(binding.key_idx, 1);
+        assert_eq!(client.routing.channels[binding.channel_idx].id, "backup");
+        client.record_task_binding("task-123", binding);
+
+        assert!(client.get_video_task("task-123").await.is_err());
+
+        let primary = primary_requests.lock().expect("primary");
+        let backup = backup_requests.lock().expect("backup");
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].path, "/v1/videos");
+        assert_eq!(backup.len(), 3);
+        assert_eq!(
+            backup
+                .iter()
+                .map(|request| request.authorization.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("Bearer backup-a"),
+                Some("Bearer backup-b"),
+                Some("Bearer backup-b")
+            ]
+        );
+        assert_eq!(backup[2].path, "/v1/videos/task-123");
+        drop(primary);
+        drop(backup);
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn image_prompt_enhancement_degrades_once_to_original_prompt() {
+        let (primary_url, primary_requests, primary_server) = spawn_mock_server(vec![
+            MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"enhancement unavailable"}}"#,
+            ),
+            MockReply::json(
+                "200 OK",
+                r#"{"data":[{"url":"https://example.com/image.png"}]}"#,
+            ),
+        ])
+        .await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"backup enhancement unavailable"}}"#,
+            )])
+            .await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-key"],
+            r#""server_error""#,
+            false,
+            5,
+        );
+        let client = Arc::new(AgnesClient::from_app(&config).expect("routed client"));
+        let tool = crate::tools::image::GenerateImageTool::new(client);
+
+        let result = tool
+            .execute(serde_json::json!({
+                "prompt": "original image prompt",
+                "enhance_prompt": true,
+            }))
+            .await
+            .expect("generation degrades successfully");
+        let text = tool_result_text(&result);
+        assert_eq!(text.matches("prompt enhancement failed").count(), 1);
+
+        let primary = primary_requests.lock().expect("primary");
+        let backup = backup_requests.lock().expect("backup");
+        assert_eq!(primary.len(), 2);
+        assert_eq!(primary[0].path, "/v1/chat/completions");
+        assert_eq!(primary[1].path, "/v1/images/generations");
+        assert_eq!(primary[1].body["prompt"], "original image prompt");
+        assert_eq!(primary[1].body["model"], "primary-model");
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0].path, "/v1/chat/completions");
+        drop(primary);
+        drop(backup);
+        primary_server.abort();
+        backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn video_prompt_enhancement_degrades_once_to_original_prompt() {
+        let (primary_url, primary_requests, primary_server) = spawn_mock_server(vec![
+            MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"enhancement unavailable"}}"#,
+            ),
+            MockReply::json("200 OK", r#"{"id":"video-task","status":"queued"}"#),
+        ])
+        .await;
+        let (backup_url, backup_requests, backup_server) =
+            spawn_mock_server(vec![MockReply::json(
+                "503 Service Unavailable",
+                r#"{"error":{"message":"backup enhancement unavailable"}}"#,
+            )])
+            .await;
+        let config = routed_app(
+            &primary_url,
+            &["primary-key"],
+            &backup_url,
+            &["backup-key"],
+            r#""server_error""#,
+            false,
+            5,
+        );
+        let client = Arc::new(AgnesClient::from_app(&config).expect("routed client"));
+        let tool = crate::tools::video::GenerateVideoTool::new(client);
+
+        let result = tool
+            .execute(serde_json::json!({
+                "prompt": "original video prompt",
+                "enhance_prompt": true,
+            }))
+            .await
+            .expect("video creation degrades successfully");
+        let text = tool_result_text(&result);
+        assert_eq!(text.matches("prompt enhancement failed").count(), 1);
+        assert!(text.contains("video-task"));
+
+        let primary = primary_requests.lock().expect("primary");
+        let backup = backup_requests.lock().expect("backup");
+        assert_eq!(primary.len(), 2);
+        assert_eq!(primary[0].path, "/v1/chat/completions");
+        assert_eq!(primary[1].path, "/v1/videos");
+        assert_eq!(primary[1].body["prompt"], "original video prompt");
+        assert_eq!(primary[1].body["model"], "primary-model");
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0].path, "/v1/chat/completions");
+        drop(primary);
+        drop(backup);
+        primary_server.abort();
+        backup_server.abort();
     }
 
     fn build_client_with_keys(keys: &[&str]) -> AgnesClient {

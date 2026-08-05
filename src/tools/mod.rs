@@ -63,7 +63,7 @@ use rust_mcp_sdk::schema::{CallToolError, CallToolResult, Tool as McpTool};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::config::AgnesConfig;
+use crate::config::{AgnesConfig, AppConfig};
 use crate::error::Result;
 use agnes_client::AgnesClient;
 
@@ -161,11 +161,28 @@ impl Default for ToolRegistry {
 /// Returns an error if the HTTP client cannot be constructed.
 pub fn create_default_registry(config: &AgnesConfig) -> Result<ToolRegistry> {
     let client = Arc::new(AgnesClient::new(config)?);
+    Ok(create_registry(&client, &config.disabled_tools))
+}
 
+/// Build the default tool registry from the full application configuration.
+///
+/// Unlike [`create_default_registry`], this constructor supports both legacy
+/// `[agnes]` configuration and explicit channel/model routing.
+///
+/// # Errors
+///
+/// Returns an error if routing normalization or HTTP client construction
+/// fails.
+pub fn create_registry_from_app(config: &AppConfig) -> Result<ToolRegistry> {
+    let client = Arc::new(AgnesClient::from_app(config)?);
+    Ok(create_registry(&client, &config.agnes.disabled_tools))
+}
+
+fn create_registry(client: &Arc<AgnesClient>, configured_disabled: &[String]) -> ToolRegistry {
     // Normalize the disabled list once: trim, drop empties, dedupe in order.
     let mut disabled: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for name in &config.disabled_tools {
+    for name in configured_disabled {
         let name = name.trim();
         if name.is_empty() {
             continue;
@@ -203,5 +220,5 @@ pub fn create_default_registry(config: &AgnesConfig) -> Result<ToolRegistry> {
     if !disabled.iter().any(|d| d == TOOL_VIDEO_STATUS) {
         registry = registry.register(video::VideoStatusTool::new(client.clone()));
     }
-    Ok(registry)
+    registry
 }

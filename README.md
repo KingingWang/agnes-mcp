@@ -9,8 +9,8 @@ Built in Rust with [`rust-mcp-sdk`](https://github.com/rust-mcp-stack/rust-mcp-s
 | Tool | Description |
 | --- | --- |
 | `agnes_image_recognition` | Vision / image understanding — describe, analyze, and answer questions about images. Accepts URLs, local files, or base64. Optional `detail`: `low` / `high` / `auto`. |
-| `agnes_generate_image` | Text-to-image and image-to-image with `agnes-image-2.1-flash`. Reference images (`image_urls`) accept http(s) URLs, **local file paths**, `data:` URIs, or raw base64 (local files and base64 are encoded inline as `data:` URIs). Optional `enhance_prompt` (expand prompt before generation) and `save_to` (download to local path). |
-| `agnes_generate_video` | Text-to-video, image-to-video, multi-image, and keyframe animation with `agnes-video-v2.0`. **Asynchronous only**: submits the task and returns a task id immediately. Optional `enhance_prompt`. Poll the result via `agnes_video_status`. |
+| `agnes_generate_image` | Text-to-image and image-to-image. Reference images (`image_urls`) accept http(s) URLs, **local file paths**, `data:` URIs, or raw base64 (local files and base64 are encoded inline as `data:` URIs). Optional `enhance_prompt` (expand prompt before generation) and `save_to` (download to local path). |
+| `agnes_generate_video` | Text-to-video, image-to-video, multi-image, and keyframe animation. **Asynchronous only**: submits the task and returns a task id immediately. Optional `enhance_prompt`. Poll the result via `agnes_video_status`. |
 | `agnes_video_status` | Check the status of a video generation task (single status check, no polling). Call periodically until the task reports `completed`. Optional `save_to` to download once complete. |
 
 ## Quick start
@@ -23,7 +23,8 @@ Generate a config file (or copy `config.example.toml`):
 ./agnes-mcp config --output config.toml
 ```
 
-Then edit `config.toml` and set your Agnes API key, or provide it via the `AGNES_API_KEY` environment variable (recommended):
+The generated v0.3 configuration defines channels, channel-local models, and
+ordered routes. Set the primary channel key through `AGNES_API_KEY` (recommended):
 
 ```bash
 export AGNES_API_KEY="sk-..."
@@ -31,29 +32,42 @@ export AGNES_API_KEY="sk-..."
 
 #### Multiple API keys (round-robin load balancing)
 
-For higher throughput, you can supply multiple Agnes API keys. Requests are distributed evenly across all keys via a relaxed-atomic counter (no lock contention).
+For higher throughput, you can supply multiple API keys per channel. Requests
+are distributed across that channel's healthy key pool.
 
-- **TOML**: `api_keys = ["sk-1", "sk-2", "sk-3"]` (under `[agnes]`)
-- **Env**: `AGNES_API_KEYS="sk-1,sk-2,sk-3"` (comma-separated)
-- **CLI**: `--api-key sk-1 --api-key sk-2 --api-key sk-3` (repeatable flag)
+- **Routing TOML**: `api_keys = ["sk-1", "sk-2", "sk-3"]` under a
+  `[routing.channels.<name>]` table, or point `api_keys_env` at a
+  comma-separated environment variable.
+- **Legacy mode**: `[agnes].api_keys`, `AGNES_API_KEYS`, and repeatable
+  `--api-key` continue to work.
 
-Keys from all sources are merged and deduped. The single-key form (`api_key`, `AGNES_API_KEY`) still works for backward compatibility; both forms can coexist.
+Inline single/list keys and the channel's named environment sources are merged,
+trimmed, and deduplicated in deterministic order.
 
 #### Retry & cooldown (automatic key failover)
 
-When an API key returns HTTP **429** (rate limited) or **401/403** (auth failure / revoked), it is automatically cooled down and the request is retried on the next healthy key:
+When an API key returns HTTP **429** (rate limited) or **401/403** (auth failure
+/ revoked), it is automatically cooled down and the request is retried on the
+next healthy key in the same channel. Once that target's key attempts are
+exhausted, the logical route may advance to its next `channel.model` target:
 
-- **429** → cooldown `key_rate_limit_cooldown_secs` (default **60s**)
-- **401 / 403** → cooldown `key_cooldown_secs` (default **600s** = 10 min)
+- **429** → `rate_limit_cooldown_secs` (default **60s**)
+- **401 / 403** → `auth_cooldown_secs` (default **600s**)
 
-Other errors (network, 5xx, other 4xx, JSON parse) **fail fast** — they are not caused by the key, so retrying on a different key wouldn't help. Configure via the `[agnes]` TOML fields `key_cooldown_secs` / `key_rate_limit_cooldown_secs`, or the `AGNES_KEY_COOLDOWN_SECS` / `AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS` env vars.
+The default cross-target policy permits `auth`, `rate_limit`, `connect`, and
+explicit `server_error`. Timeout and ambiguous transport failures do not
+fallback by default, preventing duplicate inference charges or duplicate video
+tasks. Ordinary 4xx and malformed success responses also stop immediately.
 
 #### Video task affinity (important)
 
-Agnes ties each video `task_id` to the API key that created it — querying with a different key is treated as a possible **key leak** by the server. This server pins every video status query to the key used at creation time. As a consequence:
+Some providers tie each video `task_id` to the upstream identity that created
+it. This server pins every video status query to the exact creating channel and
+API key. As a consequence:
 
 - A video task created in **session A** (process) cannot be queried from **session B**. You'll see: `video task '...' was not created by this server session`.
-- Video status queries are **not retried across keys**, even if the bound key is in cooldown — switching keys would break Agnes task ownership.
+- Video status queries are **not retried across keys, models, or channels**,
+  even if the bound key is in cooldown.
 - Restart the server and previously-created task IDs become unqueryable (affinity is in-process only).
 
 ### 2. Run (stdio — for MCP clients)
@@ -90,23 +104,71 @@ Example Claude Desktop / Cursor `mcp.json` entry:
 
 ## Configuration
 
-`agnes-mcp` reads configuration in priority order: CLI args > environment variables > TOML file > defaults.
+Legacy mode reads configuration in priority order: CLI args > environment
+variables > TOML file > defaults. Routing mode resolves each channel only from
+its inline keys and explicitly named `api_key_env` / `api_keys_env` sources.
+Legacy upstream CLI/environment overrides are rejected in routing mode instead
+of silently mutating an arbitrary channel.
 
 | Source | Keys |
 | --- | --- |
 | Env vars | `AGNES_API_KEY` (or `AGNES_TOKEN`), `AGNES_API_KEYS`, `AGNES_BASE_URL`, `AGNES_MODEL_TEXT`, `AGNES_MODEL_IMAGE`, `AGNES_MODEL_VIDEO`, `AGNES_DISABLED_TOOLS`, `AGNES_KEY_COOLDOWN_SECS`, `AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS`, `AGNES_MCP_HOST`, `AGNES_MCP_PORT`, `AGNES_MCP_TRANSPORT`, `AGNES_MCP_LOG_LEVEL` |
 | TOML `[agnes]` | `base_url`, `api_key`, `api_keys`, `model_text`, `model_image`, `model_video`, `disabled_tools`, `request_timeout_secs`, `key_cooldown_secs`, `key_rate_limit_cooldown_secs` |
+| TOML `[routing.channels.<id>]` | `base_url`, inline or named-env key sources, timeout, key-attempt limit, cooldowns, and channel-local models |
+| TOML `[routing.routes.<operation>]` | Ordered `channel.model_alias` targets and optional route-level failure classes |
 | TOML `[server]` | `name`, `host`, `port`, `transport_mode` |
 | TOML `[logging]` | `level` |
 
 See [`config.example.toml`](config.example.toml) for a fully commented example.
 
+### Channel/model fallback routing
+
+Routing is opt-in and separates connectivity from model identity:
+
+```toml
+[routing.fallback]
+on = ["auth", "rate_limit", "connect", "server_error"]
+allow_ambiguous_transport = false
+
+[routing.channels.primary]
+base_url = "https://primary.example.com"
+api_key_env = "PRIMARY_API_KEY"
+
+[routing.channels.primary.models.vision]
+name = "primary-vision-model"
+capabilities = ["chat", "vision"]
+
+[routing.channels.backup]
+base_url = "https://backup.example.com"
+api_key_env = "BACKUP_API_KEY"
+
+[routing.channels.backup.models.vision]
+name = "backup-vision-model"
+capabilities = ["chat", "vision"]
+
+[routing.routes.image_recognition]
+targets = ["primary.vision", "backup.vision"]
+```
+
+The router injects the selected target's upstream model immediately before the
+request. A fallback therefore switches base URL, API key, and model atomically.
+Four logical routes are available: `image_recognition`, `prompt_enhancement`,
+`image_generation`, and `video_generation`. Route-level `on` replaces the
+global failure list. `ambiguous_transport` additionally requires
+`allow_ambiguous_transport = true`.
+
+Do not mix `[agnes]` and `[routing]` in one file. Existing `[agnes]`
+configuration and `AgnesClient::new(&AgnesConfig)` remain supported; the public
+`AppConfig` shape gained routing state in v0.3.0, so external struct literals
+should use `..AppConfig::default()` or a supported constructor.
+
 ### Disabling tools
 
 By default every built-in MCP tool is registered and exposed to clients. If you only
-need a subset (e.g. you do not want to expose video generation), list the tool names
-to disable in `[agnes].disabled_tools`. Names must match the canonical identifiers
-exactly (case-sensitive); unknown names are ignored with a warning at startup.
+need a subset (e.g. you do not want to expose video generation), list the tool
+names to disable in legacy `[agnes].disabled_tools`, or use the provider-neutral
+environment/CLI controls in routing mode. Names must match the canonical
+identifiers exactly (case-sensitive); unknown names are ignored with a warning.
 
 Available tool names:
 
@@ -115,8 +177,7 @@ Available tool names:
 - `agnes_generate_video`
 - `agnes_video_status`
 
-Configure via any of the three sources (entries from all sources are merged and
-deduped):
+Configure via these sources (entries are merged and deduplicated):
 
 - **TOML** (`[agnes]`):
 
@@ -134,7 +195,10 @@ Default is empty — no tools are disabled.
 
 ### Configurable models
 
-The Agnes model identifiers can be overridden via the `[agnes]` TOML section (`model_text`, `model_image`, `model_video`), the `AGNES_MODEL_TEXT` / `AGNES_MODEL_IMAGE` / `AGNES_MODEL_VIDEO` environment variables, or the `--model-text` / `--model-image` / `--model-video` CLI flags. Defaults match the Agnes free-tier models (`agnes-2.0-flash`, `agnes-image-2.1-flash`, `agnes-video-v2.0`).
+In routing mode, each model alias has its own upstream `name` beneath
+`[routing.channels.<channel>.models.<alias>]`; routes select aliases in fallback
+order. Legacy `[agnes]` model fields, environment variables, and CLI flags
+remain supported only when `[routing]` is absent.
 
 ### `enhance_prompt` (image / video generation)
 
