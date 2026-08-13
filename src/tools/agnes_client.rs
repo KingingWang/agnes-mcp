@@ -12,7 +12,7 @@
 //! duration and the request is retried on the next healthy key. Video task
 //! queries are pinned to the creating key and never retried on a different key.
 
-use crate::config::{AgnesConfig, AppConfig, FallbackClass};
+use crate::config::{AgnesConfig, AppConfig, FallbackClass, ImageRecognitionConfig};
 use crate::error::{Error, Result};
 use crate::routing::{ResolvedRoutingConfig, RouteKind, RoutedResponse, ServedBy, TaskBinding};
 use reqwest::{Client, Method};
@@ -110,6 +110,7 @@ struct AttemptSummary {
 /// Asynchronous client for configured Agnes-compatible upstream channels.
 pub struct AgnesClient {
     routing: ResolvedRoutingConfig,
+    image_recognition: ImageRecognitionConfig,
     channel_runtime: Vec<ChannelRuntime>,
     /// `task_id -> full channel/key affinity`.
     task_bindings: RwLock<HashMap<String, TaskBinding>>,
@@ -124,7 +125,7 @@ impl AgnesClient {
     /// built.
     pub fn new(config: &AgnesConfig) -> Result<Self> {
         let routing = ResolvedRoutingConfig::from_legacy(config)?;
-        Self::from_routing(&routing)
+        Self::from_routing_with_image_recognition(&routing, ImageRecognitionConfig::default())
     }
 
     /// Create a client from an application configuration.
@@ -133,8 +134,9 @@ impl AgnesClient {
     ///
     /// Returns an error when routing normalization or an HTTP client fails.
     pub fn from_app(config: &AppConfig) -> Result<Self> {
+        config.validate()?;
         let routing = ResolvedRoutingConfig::from_app(config)?;
-        Self::from_routing(&routing)
+        Self::from_routing_with_image_recognition(&routing, config.image_recognition.clone())
     }
 
     /// Create a client from normalized channel/model routes.
@@ -143,6 +145,13 @@ impl AgnesClient {
     ///
     /// Returns an error if a per-channel HTTP client cannot be built.
     pub fn from_routing(routing: &ResolvedRoutingConfig) -> Result<Self> {
+        Self::from_routing_with_image_recognition(routing, ImageRecognitionConfig::default())
+    }
+
+    fn from_routing_with_image_recognition(
+        routing: &ResolvedRoutingConfig,
+        image_recognition: ImageRecognitionConfig,
+    ) -> Result<Self> {
         let mut channel_runtime = Vec::with_capacity(routing.channels.len());
         for channel in &routing.channels {
             if channel.api_keys.len() > 1 {
@@ -173,6 +182,7 @@ impl AgnesClient {
         }
         Ok(Self {
             routing: routing.clone(),
+            image_recognition,
             channel_runtime,
             task_bindings: RwLock::new(HashMap::new()),
         })
@@ -411,6 +421,18 @@ impl AgnesClient {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<RoutedResponse<serde_json::Value>> {
+        self.request_routed_with_model(route_kind, method, path, body, None)
+            .await
+    }
+
+    async fn request_routed_with_model(
+        &self,
+        route_kind: RouteKind,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        model_override: Option<&str>,
+    ) -> Result<RoutedResponse<serde_json::Value>> {
         let route = self.routing.route(route_kind)?;
         let mut summaries = Vec::new();
 
@@ -418,7 +440,8 @@ impl AgnesClient {
             let channel = &self.routing.channels[target.channel_idx];
             let effective_body = body
                 .map(|value| {
-                    inject_model(value, &target.upstream_model_name).map_err(|error| {
+                    let model = model_override.unwrap_or(&target.upstream_model_name);
+                    inject_model(value, model).map_err(|error| {
                         Error::config(format!(
                             "route {} target {}.{} request preparation failed: {error}",
                             route_kind.as_str(),
@@ -432,6 +455,7 @@ impl AgnesClient {
                 route = route_kind.as_str(),
                 channel = %channel.id,
                 model_alias = %target.model_alias,
+                upstream_model = model_override.unwrap_or(&target.upstream_model_name),
                 target_ordinal,
                 "attempting upstream route target"
             );
@@ -452,7 +476,9 @@ impl AgnesClient {
                             channel_id: channel.id.clone(),
                             channel_idx: target.channel_idx,
                             model_alias: target.model_alias.clone(),
-                            upstream_model_name: target.upstream_model_name.clone(),
+                            upstream_model_name: model_override
+                                .unwrap_or(&target.upstream_model_name)
+                                .to_string(),
                             key_index: key_idx,
                             target_ordinal,
                         },
@@ -677,6 +703,76 @@ impl AgnesClient {
             .await
     }
 
+    /// POST an image-recognition chat completion with an optional delayed
+    /// fallback-model request. Once the fallback starts, the first successful
+    /// response wins; an error from either request leaves the other request
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// Returns the primary error when it completes before the fallback delay,
+    /// or a combined error when both raced requests fail.
+    pub async fn image_recognition_completions(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<RoutedResponse<serde_json::Value>> {
+        let primary = self.chat_completions_for(RouteKind::ImageRecognition, body);
+        tokio::pin!(primary);
+
+        if !self.image_recognition.fallback_enabled {
+            return primary.await;
+        }
+
+        let fallback_delay = tokio::time::sleep(Duration::from_secs(
+            self.image_recognition.fallback_after_secs,
+        ));
+        tokio::pin!(fallback_delay);
+
+        tokio::select! {
+            biased;
+            result = &mut primary => return result,
+            () = &mut fallback_delay => {}
+        }
+
+        let fallback_model = self.image_recognition.fallback_model.as_str();
+        tracing::warn!(
+            fallback_after_secs = self.image_recognition.fallback_after_secs,
+            fallback_model,
+            "image recognition primary request is still pending; launching fallback model request"
+        );
+        let fallback = self.request_routed_with_model(
+            RouteKind::ImageRecognition,
+            Method::POST,
+            RouteKind::ImageRecognition.endpoint_path(),
+            Some(body),
+            Some(fallback_model),
+        );
+        tokio::pin!(fallback);
+
+        tokio::select! {
+            primary_result = &mut primary => match primary_result {
+                Ok(response) => Ok(response),
+                Err(primary_error) => fallback.await.map_err(|fallback_error| {
+                    image_recognition_race_error(
+                        &primary_error,
+                        fallback_model,
+                        &fallback_error,
+                    )
+                }),
+            },
+            fallback_result = &mut fallback => match fallback_result {
+                Ok(response) => Ok(response),
+                Err(fallback_error) => primary.await.map_err(|primary_error| {
+                    image_recognition_race_error(
+                        &primary_error,
+                        fallback_model,
+                        &fallback_error,
+                    )
+                }),
+            },
+        }
+    }
+
     /// POST `/v1/images/generations`.
     ///
     /// # Errors
@@ -894,6 +990,16 @@ fn inject_model(body: &serde_json::Value, model: &str) -> Result<serde_json::Val
         serde_json::Value::String(model.to_string()),
     );
     Ok(effective)
+}
+
+fn image_recognition_race_error(
+    primary_error: &Error,
+    fallback_model: &str,
+    fallback_error: &Error,
+) -> Error {
+    Error::api(format!(
+        "image recognition primary request failed: {primary_error}; fallback model {fallback_model:?} failed: {fallback_error}"
+    ))
 }
 
 const fn classify_status(status: u16) -> Option<FallbackClass> {
@@ -1225,28 +1331,28 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                let Some(request) = read_request(&mut socket).await else {
-                    continue;
-                };
-                captured_for_server
-                    .lock()
-                    .expect("capture lock")
-                    .push(request);
                 let reply = replies
                     .get(reply_index)
                     .unwrap_or_else(|| replies.last().expect("nonempty replies"))
                     .clone();
                 reply_index = reply_index.saturating_add(1);
-                if !reply.delay.is_zero() {
-                    tokio::time::sleep(reply.delay).await;
-                }
-                let declared_length = reply.declared_length.unwrap_or(reply.body.len());
-                let response = format!(
-                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: \
-                     {declared_length}\r\nConnection: close\r\n\r\n{}",
-                    reply.status, reply.body
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
+                let captured = Arc::clone(&captured_for_server);
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    captured.lock().expect("capture lock").push(request);
+                    if !reply.delay.is_zero() {
+                        tokio::time::sleep(reply.delay).await;
+                    }
+                    let declared_length = reply.declared_length.unwrap_or(reply.body.len());
+                    let response = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: \
+                         {declared_length}\r\nConnection: close\r\n\r\n{}",
+                        reply.status, reply.body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
             }
         });
         (format!("http://{address}"), captured, server)
@@ -1560,6 +1666,135 @@ targets = ["primary.all", "backup.all"]
         drop(backup);
         primary_server.abort();
         backup_server.abort();
+    }
+
+    #[tokio::test]
+    async fn image_recognition_latency_fallback_wins_when_primary_is_slow() {
+        let (url, requests, server) = spawn_mock_server(vec![
+            MockReply::json(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"primary"}}]}"#,
+            )
+            .delayed(Duration::from_millis(1_500)),
+            MockReply::json(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"fallback"}}]}"#,
+            ),
+        ])
+        .await;
+        let mut config = AppConfig::default();
+        config.agnes.base_url = url;
+        config.agnes.api_key = Some("test-key".to_string());
+        config.agnes.request_timeout_secs = 5;
+        config.image_recognition.fallback_after_secs = 1;
+        let client = AgnesClient::from_app(&config).expect("client");
+
+        let response = client
+            .image_recognition_completions(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+            )
+            .await
+            .expect("fallback response");
+
+        assert_eq!(
+            extract_chat_text(&response.value).as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(
+            response.served_by.upstream_model_name,
+            crate::config::IMAGE_RECOGNITION_FALLBACK_MODEL
+        );
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body["model"], crate::config::MODEL_TEXT);
+        assert_eq!(
+            requests[1].body["model"],
+            crate::config::IMAGE_RECOGNITION_FALLBACK_MODEL
+        );
+        drop(requests);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn image_recognition_primary_can_win_after_fallback_starts() {
+        let (url, requests, server) = spawn_mock_server(vec![
+            MockReply::json(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"primary"}}]}"#,
+            )
+            .delayed(Duration::from_millis(1_100)),
+            MockReply::json(
+                "200 OK",
+                r#"{"choices":[{"message":{"content":"fallback"}}]}"#,
+            )
+            .delayed(Duration::from_millis(500)),
+        ])
+        .await;
+        let mut config = AppConfig::default();
+        config.agnes.base_url = url;
+        config.agnes.api_key = Some("test-key".to_string());
+        config.agnes.request_timeout_secs = 5;
+        config.image_recognition.fallback_after_secs = 1;
+        let client = AgnesClient::from_app(&config).expect("client");
+
+        let response = client
+            .image_recognition_completions(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+            )
+            .await
+            .expect("primary response");
+
+        assert_eq!(
+            extract_chat_text(&response.value).as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            response.served_by.upstream_model_name,
+            crate::config::MODEL_TEXT
+        );
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body["model"], crate::config::MODEL_TEXT);
+        assert_eq!(
+            requests[1].body["model"],
+            crate::config::IMAGE_RECOGNITION_FALLBACK_MODEL
+        );
+        drop(requests);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn image_recognition_latency_fallback_can_be_disabled() {
+        let (url, requests, server) = spawn_mock_server(vec![MockReply::json(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"primary"}}]}"#,
+        )
+        .delayed(Duration::from_millis(1_100))])
+        .await;
+        let mut config = AppConfig::default();
+        config.agnes.base_url = url;
+        config.agnes.api_key = Some("test-key".to_string());
+        config.agnes.request_timeout_secs = 5;
+        config.image_recognition.fallback_enabled = false;
+        config.image_recognition.fallback_after_secs = 1;
+        let client = AgnesClient::from_app(&config).expect("client");
+
+        let response = client
+            .image_recognition_completions(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+            )
+            .await
+            .expect("primary response");
+
+        assert_eq!(
+            extract_chat_text(&response.value).as_deref(),
+            Some("primary")
+        );
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body["model"], crate::config::MODEL_TEXT);
+        drop(requests);
+        server.abort();
     }
 
     #[tokio::test]

@@ -17,7 +17,11 @@ use std::path::Path;
 pub const DEFAULT_AGNES_BASE_URL: &str = "https://apihub.agnes-ai.com";
 
 /// Agnes chat/text model identifier.
-pub const MODEL_TEXT: &str = "agnes-2.0-flash";
+pub const MODEL_TEXT: &str = "agnes-2.5-flash";
+/// Default delayed fallback model for image recognition.
+pub const IMAGE_RECOGNITION_FALLBACK_MODEL: &str = "agnes-2.0-flash";
+/// Default byte threshold that triggers image-recognition compression.
+pub const IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES: u64 = 1024 * 1024;
 /// Agnes image generation model identifier.
 pub const MODEL_IMAGE: &str = "agnes-image-2.1-flash";
 /// Agnes video generation model identifier.
@@ -32,6 +36,9 @@ pub struct AppConfig {
     /// Explicit channel/model routing. `None` selects legacy `[agnes]` mode.
     pub routing: Option<RoutingConfig>,
 
+    /// Image-recognition-specific latency fallback settings.
+    pub image_recognition: ImageRecognitionConfig,
+
     /// Server / transport configuration.
     pub server: ServerConfig,
 
@@ -43,6 +50,8 @@ pub struct AppConfig {
 struct RawAppConfig {
     agnes: Option<AgnesConfig>,
     routing: Option<RoutingConfig>,
+    #[serde(default)]
+    image_recognition: ImageRecognitionConfig,
     #[serde(default)]
     server: ServerConfig,
     #[serde(default)]
@@ -63,6 +72,7 @@ impl<'de> Deserialize<'de> for AppConfig {
         Ok(Self {
             agnes: raw.agnes.unwrap_or_default(),
             routing: raw.routing,
+            image_recognition: raw.image_recognition,
             server: raw.server,
             logging: raw.logging,
         })
@@ -74,12 +84,13 @@ impl Serialize for AppConfig {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("AppConfig", 3)?;
+        let mut state = serializer.serialize_struct("AppConfig", 4)?;
         if let Some(routing) = &self.routing {
             state.serialize_field("routing", routing)?;
         } else {
             state.serialize_field("agnes", &self.agnes)?;
         }
+        state.serialize_field("image_recognition", &self.image_recognition)?;
         state.serialize_field("server", &self.server)?;
         state.serialize_field("logging", &self.logging)?;
         state.end()
@@ -123,6 +134,13 @@ impl AppConfig {
     /// - `AGNES_MODEL_TEXT`             → `agnes.model_text`
     /// - `AGNES_MODEL_IMAGE`            → `agnes.model_image`
     /// - `AGNES_MODEL_VIDEO`            → `agnes.model_video`
+    /// - `AGNES_IMAGE_RECOGNITION_FALLBACK_ENABLED` → `image_recognition.fallback_enabled`
+    /// - `AGNES_IMAGE_RECOGNITION_FALLBACK_AFTER_SECS` → `image_recognition.fallback_after_secs`
+    /// - `AGNES_IMAGE_RECOGNITION_FALLBACK_MODEL` → `image_recognition.fallback_model`
+    /// - `AGNES_IMAGE_RECOGNITION_COMPRESSION_ENABLED` → `image_recognition.compression_enabled`
+    /// - `AGNES_IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES` → `image_recognition.compression_threshold_bytes`
+    /// - `AGNES_IMAGE_RECOGNITION_COMPRESSION_MAX_LONG_EDGE` → `image_recognition.compression_max_long_edge`
+    /// - `AGNES_IMAGE_RECOGNITION_COMPRESSION_JPEG_QUALITY` → `image_recognition.compression_jpeg_quality`
     /// - `AGNES_DISABLED_TOOLS`         → `agnes.disabled_tools` (comma-separated)
     pub fn apply_env(&mut self) {
         if self.routing.is_none() {
@@ -201,6 +219,45 @@ impl AppConfig {
                     .collect();
             }
         }
+        self.apply_image_recognition_env();
+    }
+
+    fn apply_image_recognition_env(&mut self) {
+        if let Ok(enabled) = std::env::var("AGNES_IMAGE_RECOGNITION_FALLBACK_ENABLED") {
+            if let Ok(parsed) = enabled.trim().parse::<bool>() {
+                self.image_recognition.fallback_enabled = parsed;
+            }
+        }
+        if let Ok(secs) = std::env::var("AGNES_IMAGE_RECOGNITION_FALLBACK_AFTER_SECS") {
+            if let Ok(parsed) = secs.trim().parse::<u64>() {
+                self.image_recognition.fallback_after_secs = parsed;
+            }
+        }
+        if let Ok(model) = std::env::var("AGNES_IMAGE_RECOGNITION_FALLBACK_MODEL") {
+            if !model.trim().is_empty() {
+                self.image_recognition.fallback_model = model.trim().to_string();
+            }
+        }
+        if let Ok(enabled) = std::env::var("AGNES_IMAGE_RECOGNITION_COMPRESSION_ENABLED") {
+            if let Ok(parsed) = enabled.trim().parse::<bool>() {
+                self.image_recognition.compression_enabled = parsed;
+            }
+        }
+        if let Ok(bytes) = std::env::var("AGNES_IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES") {
+            if let Ok(parsed) = bytes.trim().parse::<u64>() {
+                self.image_recognition.compression_threshold_bytes = parsed;
+            }
+        }
+        if let Ok(pixels) = std::env::var("AGNES_IMAGE_RECOGNITION_COMPRESSION_MAX_LONG_EDGE") {
+            if let Ok(parsed) = pixels.trim().parse::<u32>() {
+                self.image_recognition.compression_max_long_edge = parsed;
+            }
+        }
+        if let Ok(quality) = std::env::var("AGNES_IMAGE_RECOGNITION_COMPRESSION_JPEG_QUALITY") {
+            if let Ok(parsed) = quality.trim().parse::<u8>() {
+                self.image_recognition.compression_jpeg_quality = parsed;
+            }
+        }
     }
 
     /// Validate the configuration, returning an error if a required field is
@@ -210,6 +267,7 @@ impl AppConfig {
     ///
     /// Returns an error if the API key is missing or the base URL is invalid.
     pub fn validate(&self) -> Result<()> {
+        self.image_recognition.validate()?;
         if let Some(routing) = &self.routing {
             return routing.validate();
         }
@@ -226,6 +284,81 @@ impl AppConfig {
             )));
         }
         Ok(())
+    }
+}
+
+/// Latency-triggered fallback behavior for image recognition.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ImageRecognitionConfig {
+    /// Whether to launch a second image-recognition request when the primary
+    /// request has not completed within [`Self::fallback_after_secs`].
+    #[serde(default = "default_image_recognition_fallback_enabled")]
+    pub fallback_enabled: bool,
+    /// Delay before launching the fallback request.
+    #[serde(default = "default_image_recognition_fallback_after_secs")]
+    pub fallback_after_secs: u64,
+    /// Model injected into the delayed fallback request.
+    #[serde(default = "default_image_recognition_fallback_model")]
+    pub fallback_model: String,
+    /// Whether inline images larger than
+    /// [`Self::compression_threshold_bytes`] may be recompressed before an
+    /// image-recognition request. HTTP(S) URLs are never downloaded locally.
+    #[serde(default = "default_image_recognition_compression_enabled")]
+    pub compression_enabled: bool,
+    /// Original decoded byte length above which compression is attempted.
+    #[serde(default = "default_image_recognition_compression_threshold_bytes")]
+    pub compression_threshold_bytes: u64,
+    /// Maximum output width or height. Aspect ratio is preserved.
+    #[serde(default = "default_image_recognition_compression_max_long_edge")]
+    pub compression_max_long_edge: u32,
+    /// JPEG quality used for compressed output.
+    #[serde(default = "default_image_recognition_compression_jpeg_quality")]
+    pub compression_jpeg_quality: u8,
+}
+
+impl ImageRecognitionConfig {
+    /// Validate the latency fallback settings.
+    fn validate(&self) -> Result<()> {
+        if self.fallback_enabled && self.fallback_after_secs == 0 {
+            return Err(Error::config(
+                "image_recognition.fallback_after_secs must be greater than zero when fallback is enabled",
+            ));
+        }
+        if self.fallback_enabled && self.fallback_model.trim().is_empty() {
+            return Err(Error::config(
+                "image_recognition.fallback_model must not be empty when fallback is enabled",
+            ));
+        }
+        if self.compression_enabled && self.compression_threshold_bytes == 0 {
+            return Err(Error::config(
+                "image_recognition.compression_threshold_bytes must be greater than zero when compression is enabled",
+            ));
+        }
+        if self.compression_enabled && self.compression_max_long_edge == 0 {
+            return Err(Error::config(
+                "image_recognition.compression_max_long_edge must be greater than zero when compression is enabled",
+            ));
+        }
+        if self.compression_enabled && !(1..=100).contains(&self.compression_jpeg_quality) {
+            return Err(Error::config(
+                "image_recognition.compression_jpeg_quality must be between 1 and 100",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for ImageRecognitionConfig {
+    fn default() -> Self {
+        Self {
+            fallback_enabled: default_image_recognition_fallback_enabled(),
+            fallback_after_secs: default_image_recognition_fallback_after_secs(),
+            fallback_model: default_image_recognition_fallback_model(),
+            compression_enabled: default_image_recognition_compression_enabled(),
+            compression_threshold_bytes: default_image_recognition_compression_threshold_bytes(),
+            compression_max_long_edge: default_image_recognition_compression_max_long_edge(),
+            compression_jpeg_quality: default_image_recognition_compression_jpeg_quality(),
+        }
     }
 }
 
@@ -631,6 +764,34 @@ const fn default_request_timeout() -> u64 {
     180
 }
 
+const fn default_image_recognition_fallback_enabled() -> bool {
+    true
+}
+
+const fn default_image_recognition_fallback_after_secs() -> u64 {
+    15
+}
+
+fn default_image_recognition_fallback_model() -> String {
+    IMAGE_RECOGNITION_FALLBACK_MODEL.to_string()
+}
+
+const fn default_image_recognition_compression_enabled() -> bool {
+    true
+}
+
+const fn default_image_recognition_compression_threshold_bytes() -> u64 {
+    IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES
+}
+
+const fn default_image_recognition_compression_max_long_edge() -> u32 {
+    2048
+}
+
+const fn default_image_recognition_compression_jpeg_quality() -> u8 {
+    90
+}
+
 const fn default_max_key_attempts() -> usize {
     3
 }
@@ -968,6 +1129,58 @@ mod tests {
         assert_eq!(cfg.model_text, MODEL_TEXT);
         assert_eq!(cfg.model_image, MODEL_IMAGE);
         assert_eq!(cfg.model_video, MODEL_VIDEO);
+    }
+
+    #[test]
+    fn default_image_recognition_latency_fallback_matches_contract() {
+        let cfg = AppConfig::default();
+        assert!(cfg.image_recognition.fallback_enabled);
+        assert_eq!(cfg.image_recognition.fallback_after_secs, 15);
+        assert_eq!(
+            cfg.image_recognition.fallback_model,
+            IMAGE_RECOGNITION_FALLBACK_MODEL
+        );
+        assert!(cfg.image_recognition.compression_enabled);
+        assert_eq!(
+            cfg.image_recognition.compression_threshold_bytes,
+            IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES
+        );
+        assert_eq!(cfg.image_recognition.compression_max_long_edge, 2048);
+        assert_eq!(cfg.image_recognition.compression_jpeg_quality, 90);
+    }
+
+    #[test]
+    fn image_recognition_latency_fallback_parses_and_validates() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+[agnes]
+api_key = "sk-test"
+
+[image_recognition]
+fallback_enabled = true
+fallback_after_secs = 7
+fallback_model = "custom-fallback"
+compression_enabled = true
+compression_threshold_bytes = 2048
+compression_max_long_edge = 1600
+compression_jpeg_quality = 92
+"#,
+        )
+        .expect("image recognition fallback config");
+        assert_eq!(cfg.image_recognition.fallback_after_secs, 7);
+        assert_eq!(cfg.image_recognition.fallback_model, "custom-fallback");
+        assert_eq!(cfg.image_recognition.compression_threshold_bytes, 2048);
+        assert_eq!(cfg.image_recognition.compression_max_long_edge, 1600);
+        assert_eq!(cfg.image_recognition.compression_jpeg_quality, 92);
+        cfg.validate().expect("valid fallback config");
+
+        let mut invalid = cfg;
+        invalid.image_recognition.fallback_after_secs = 0;
+        assert!(invalid
+            .validate()
+            .expect_err("zero delay must fail")
+            .to_string()
+            .contains("fallback_after_secs"));
     }
 
     #[test]

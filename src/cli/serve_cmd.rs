@@ -186,6 +186,16 @@ fn log_routing_summary(config: &AppConfig) -> Result<(), Error> {
             .join(" -> ");
         tracing::info!(route = kind.as_str(), targets, "upstream route configured");
     }
+    tracing::info!(
+        fallback_enabled = config.image_recognition.fallback_enabled,
+        fallback_after_secs = config.image_recognition.fallback_after_secs,
+        fallback_model = %config.image_recognition.fallback_model,
+        compression_enabled = config.image_recognition.compression_enabled,
+        compression_threshold_bytes = config.image_recognition.compression_threshold_bytes,
+        compression_max_long_edge = config.image_recognition.compression_max_long_edge,
+        compression_jpeg_quality = config.image_recognition.compression_jpeg_quality,
+        "image recognition resilience and preprocessing configured"
+    );
     Ok(())
 }
 

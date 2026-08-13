@@ -59,6 +59,40 @@ explicit `server_error`. Timeout and ambiguous transport failures do not
 fallback by default, preventing duplicate inference charges or duplicate video
 tasks. Ordinary 4xx and malformed success responses also stop immediately.
 
+#### Image recognition latency fallback
+
+Image recognition uses `agnes-2.5-flash` by default. If its request is still
+pending after 15 seconds, the server launches one additional request with
+`agnes-2.0-flash`. The original request remains active, and the first
+successful response wins. Configure or disable this behavior independently:
+
+```toml
+[image_recognition]
+fallback_enabled = true
+fallback_after_secs = 15
+fallback_model = "agnes-2.0-flash"
+compression_enabled = true
+compression_threshold_bytes = 1048576
+compression_max_long_edge = 2048
+compression_jpeg_quality = 90
+```
+
+The equivalent environment variables are
+`AGNES_IMAGE_RECOGNITION_FALLBACK_ENABLED`,
+`AGNES_IMAGE_RECOGNITION_FALLBACK_AFTER_SECS`, and
+`AGNES_IMAGE_RECOGNITION_FALLBACK_MODEL`. Compression settings use
+`AGNES_IMAGE_RECOGNITION_COMPRESSION_ENABLED`,
+`AGNES_IMAGE_RECOGNITION_COMPRESSION_THRESHOLD_BYTES`,
+`AGNES_IMAGE_RECOGNITION_COMPRESSION_MAX_LONG_EDGE`, and
+`AGNES_IMAGE_RECOGNITION_COMPRESSION_JPEG_QUALITY`.
+
+Compression is adaptive: inline images at or below 1 MiB are passed through
+byte-for-byte. Larger local files, data URIs, and raw base64 images are decoded,
+EXIF orientation is applied, the long edge is limited to 2048px, and the result
+is encoded as JPEG quality 90. The original is retained when recompression does
+not make it smaller. HTTP(S) URLs remain untouched rather than being downloaded
+by the MCP server.
+
 #### Video task affinity (important)
 
 Some providers tie each video `task_id` to the upstream identity that created
@@ -112,8 +146,9 @@ of silently mutating an arbitrary channel.
 
 | Source | Keys |
 | --- | --- |
-| Env vars | `AGNES_API_KEY` (or `AGNES_TOKEN`), `AGNES_API_KEYS`, `AGNES_BASE_URL`, `AGNES_MODEL_TEXT`, `AGNES_MODEL_IMAGE`, `AGNES_MODEL_VIDEO`, `AGNES_DISABLED_TOOLS`, `AGNES_KEY_COOLDOWN_SECS`, `AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS`, `AGNES_MCP_HOST`, `AGNES_MCP_PORT`, `AGNES_MCP_TRANSPORT`, `AGNES_MCP_LOG_LEVEL` |
+| Env vars | `AGNES_API_KEY` (or `AGNES_TOKEN`), `AGNES_API_KEYS`, `AGNES_BASE_URL`, `AGNES_MODEL_TEXT`, `AGNES_MODEL_IMAGE`, `AGNES_MODEL_VIDEO`, `AGNES_IMAGE_RECOGNITION_FALLBACK_*`, `AGNES_IMAGE_RECOGNITION_COMPRESSION_*`, `AGNES_DISABLED_TOOLS`, `AGNES_KEY_COOLDOWN_SECS`, `AGNES_KEY_RATE_LIMIT_COOLDOWN_SECS`, `AGNES_MCP_HOST`, `AGNES_MCP_PORT`, `AGNES_MCP_TRANSPORT`, `AGNES_MCP_LOG_LEVEL` |
 | TOML `[agnes]` | `base_url`, `api_key`, `api_keys`, `model_text`, `model_image`, `model_video`, `disabled_tools`, `request_timeout_secs`, `key_cooldown_secs`, `key_rate_limit_cooldown_secs` |
+| TOML `[image_recognition]` | `fallback_enabled`, `fallback_after_secs`, `fallback_model`, `compression_enabled`, `compression_threshold_bytes`, `compression_max_long_edge`, `compression_jpeg_quality` |
 | TOML `[routing.channels.<id>]` | `base_url`, inline or named-env key sources, timeout, key-attempt limit, cooldowns, and channel-local models |
 | TOML `[routing.routes.<operation>]` | Ordered `channel.model_alias` targets and optional route-level failure classes |
 | TOML `[server]` | `name`, `host`, `port`, `transport_mode` |

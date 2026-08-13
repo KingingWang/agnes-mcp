@@ -2,7 +2,7 @@
 //!
 //! A Model Context Protocol server exposing the Agnes AI free models:
 //!
-//! - **agnes-2.0-flash** — multimodal image recognition (vision) and internal
+//! - **agnes-2.5-flash** — multimodal image recognition (vision) and internal
 //!   prompt enhancement via an OpenAI-compatible endpoint.
 //! - **agnes-image-2.1-flash** — text-to-image and image-to-image generation.
 //! - **agnes-video-v2.0** — text-to-video, image-to-video, multi-image and

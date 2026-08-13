@@ -31,7 +31,7 @@ auth_cooldown_secs = 600
 rate_limit_cooldown_secs = 60
 
 [routing.channels.agnes.models.vision]
-name = "agnes-2.0-flash"
+name = "agnes-2.5-flash"
 capabilities = ["chat", "vision"]
 
 [routing.channels.agnes.models.image]
@@ -81,6 +81,25 @@ targets = ["agnes.video"]
 # ambiguous response might mean the first provider already created a task.
 # targets = ["agnes.video", "backup.video"]
 on = ["auth", "rate_limit", "connect"]
+
+# =============================================================================
+# Image recognition latency fallback
+# =============================================================================
+[image_recognition]
+# If the primary request has not completed after this delay, send the same
+# request again with fallback_model. Both requests remain eligible and the
+# first successful response wins.
+fallback_enabled = true
+fallback_after_secs = 15
+fallback_model = "agnes-2.0-flash"
+# Inline images at or below 1 MiB are passed through byte-for-byte. Larger
+# local files, data URIs, and raw base64 images are resized to at most 2048px
+# on the long edge and encoded as JPEG quality 90, but only when that reduces
+# the payload. HTTP(S) URLs remain untouched.
+compression_enabled = true
+compression_threshold_bytes = 1048576
+compression_max_long_edge = 2048
+compression_jpeg_quality = 90
 
 # In routing mode, use these provider-neutral controls through env/CLI:
 # AGNES_DISABLED_TOOLS="agnes_generate_video,agnes_video_status"

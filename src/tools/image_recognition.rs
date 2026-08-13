@@ -3,10 +3,10 @@
 
 #![allow(clippy::missing_docs_in_private_items)]
 
-use crate::routing::RouteKind;
+use crate::config::ImageRecognitionConfig;
 use crate::tools::agnes_client::{extract_chat_text, ChatMessage};
 use crate::tools::{agnes_client::AgnesClient, Tool};
-use crate::utils::resolve_image_input;
+use crate::utils::resolve_image_input_for_recognition;
 use async_trait::async_trait;
 use rust_mcp_sdk::macros;
 use rust_mcp_sdk::schema::{CallToolError, CallToolResult, Tool as McpTool};
@@ -45,13 +45,23 @@ pub struct ImageRecognitionToolParams {
 /// `agnes_image_recognition` tool implementation.
 pub struct ImageRecognitionTool {
     client: Arc<AgnesClient>,
+    image_config: ImageRecognitionConfig,
 }
 
 impl ImageRecognitionTool {
     /// Create a new image recognition tool.
     #[must_use]
     pub fn new(client: Arc<AgnesClient>) -> Self {
-        Self { client }
+        Self::with_config(client, ImageRecognitionConfig::default())
+    }
+
+    /// Create an image recognition tool with explicit preprocessing settings.
+    #[must_use]
+    pub fn with_config(client: Arc<AgnesClient>, image_config: ImageRecognitionConfig) -> Self {
+        Self {
+            client,
+            image_config,
+        }
     }
 }
 
@@ -73,7 +83,16 @@ impl Tool for ImageRecognitionTool {
                 )
             })?;
 
-        let image_url = resolve_image_input(&params.image).map_err(|e| {
+        let image = params.image.clone();
+        let image_config = self.image_config.clone();
+        let image_url = tokio::task::spawn_blocking(move || {
+            resolve_image_input_for_recognition(&image, &image_config)
+        })
+        .await
+        .map_err(|error| {
+            CallToolError::from_message(format!("Agnes image preprocessing task failed: {error}"))
+        })?
+        .map_err(|e| {
             CallToolError::invalid_arguments(
                 "agnes_image_recognition",
                 Some(format!("could not load image: {e}")),
@@ -113,7 +132,7 @@ impl Tool for ImageRecognitionTool {
 
         let response = self
             .client
-            .chat_completions_for(RouteKind::ImageRecognition, &body)
+            .image_recognition_completions(&body)
             .await
             .map_err(|e| {
                 CallToolError::from_message(format!("Agnes image recognition failed: {e}"))

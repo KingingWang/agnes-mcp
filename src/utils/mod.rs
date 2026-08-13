@@ -1,6 +1,20 @@
 //! Shared utility helpers.
 
+use crate::config::ImageRecognitionConfig;
 use base64::prelude::*;
+use fast_image_resize::images::Image as ResizeImage;
+use fast_image_resize::Resizer;
+use image::codecs::jpeg::JpegEncoder;
+use image::{
+    DynamicImage, GenericImageView, ImageBuffer, ImageDecoder, ImageReader, Limits, Rgb, RgbaImage,
+};
+use std::io::Cursor;
+
+/// A decoded inline image plus the MIME type supplied by its input wrapper.
+struct InlineImage {
+    bytes: Vec<u8>,
+    mime: String,
+}
 
 /// Resolve an image input into a value usable in an OpenAI-compatible
 /// `image_url` content part.
@@ -56,6 +70,222 @@ pub fn resolve_image_input(image: &str) -> crate::error::Result<String> {
         "data:image/png;base64,{}",
         BASE64_STANDARD.encode(bytes)
     ))
+}
+
+/// Resolve an image for vision inference and adaptively compress large inline
+/// images according to `config`.
+///
+/// HTTP(S) URLs are passed through unchanged. Local files, data URIs, and raw
+/// base64 are decoded to bytes; inputs at or below the configured threshold
+/// are returned byte-for-byte, while larger decodable JPEG/PNG/WebP images are
+/// resized if needed and encoded as high-quality JPEG. The compressed output
+/// replaces the original only when it is strictly smaller.
+///
+/// # Errors
+///
+/// Returns an error for malformed data URIs, invalid base64, or missing files.
+/// Decode/compression failures fall back to the original image bytes.
+pub fn resolve_image_input_for_recognition(
+    image: &str,
+    config: &ImageRecognitionConfig,
+) -> crate::error::Result<String> {
+    let trimmed = image.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+
+    let inline = decode_inline_image(trimmed)?;
+    if !config.compression_enabled
+        || inline.bytes.len() as u64 <= config.compression_threshold_bytes
+    {
+        return Ok(encode_data_uri(&inline.mime, &inline.bytes));
+    }
+
+    match compress_image_for_recognition(&inline.bytes, config) {
+        Ok(compressed) if compressed.len() < inline.bytes.len() => {
+            tracing::info!(
+                original_bytes = inline.bytes.len(),
+                compressed_bytes = compressed.len(),
+                saved_percent = 100usize
+                    .saturating_sub(compressed.len().saturating_mul(100) / inline.bytes.len()),
+                max_long_edge = config.compression_max_long_edge,
+                jpeg_quality = config.compression_jpeg_quality,
+                "compressed image recognition input"
+            );
+            Ok(encode_data_uri("image/jpeg", &compressed))
+        }
+        Ok(_) => {
+            tracing::debug!(
+                original_bytes = inline.bytes.len(),
+                "image compression did not reduce input size; keeping original bytes"
+            );
+            Ok(encode_data_uri(&inline.mime, &inline.bytes))
+        }
+        Err(error) => {
+            tracing::warn!(
+                original_bytes = inline.bytes.len(),
+                %error,
+                "image compression failed; keeping original bytes"
+            );
+            Ok(encode_data_uri(&inline.mime, &inline.bytes))
+        }
+    }
+}
+
+fn decode_inline_image(image: &str) -> crate::error::Result<InlineImage> {
+    if image.is_empty() {
+        return Err(crate::error::Error::config("image input cannot be empty"));
+    }
+    if let Some(data) = image.strip_prefix("data:") {
+        let (metadata, payload) = data.split_once(',').ok_or_else(|| {
+            crate::error::Error::config("image data URI is missing the comma separator")
+        })?;
+        if !metadata
+            .split(';')
+            .skip(1)
+            .any(|parameter| parameter.eq_ignore_ascii_case("base64"))
+        {
+            return Err(crate::error::Error::config(
+                "image data URI must use base64 encoding",
+            ));
+        }
+        let mime = metadata.split(';').next().unwrap_or("image/png").trim();
+        let bytes = decode_base64_image(payload)?;
+        return Ok(InlineImage {
+            bytes,
+            mime: mime.to_string(),
+        });
+    }
+
+    let path = std::path::Path::new(image);
+    if path.is_file() {
+        return Ok(InlineImage {
+            bytes: std::fs::read(path)?,
+            mime: mime_from_ext(path).to_string(),
+        });
+    }
+    if looks_like_path(image) {
+        return Err(crate::error::Error::config(format!(
+            "image file not found: {image}"
+        )));
+    }
+
+    Ok(InlineImage {
+        bytes: decode_base64_image(image)?,
+        mime: "image/png".to_string(),
+    })
+}
+
+fn decode_base64_image(encoded: &str) -> crate::error::Result<Vec<u8>> {
+    BASE64_STANDARD
+        .decode(encoded.trim())
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(encoded.trim()))
+        .map_err(|error| {
+            crate::error::Error::config(format!(
+                "image input is neither an existing file nor valid base64: {error}"
+            ))
+        })
+}
+
+fn encode_data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes))
+}
+
+fn compress_image_for_recognition(
+    bytes: &[u8],
+    config: &ImageRecognitionConfig,
+) -> crate::error::Result<Vec<u8>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| crate::error::Error::config(format!("invalid image data: {error}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| crate::error::Error::config(format!("unsupported image data: {error}")))?;
+    let (decoded_width, decoded_height) = decoder.dimensions();
+    let decoded_bytes = u64::from(decoded_width)
+        .saturating_mul(u64::from(decoded_height))
+        .saturating_mul(u64::from(decoder.color_type().bytes_per_pixel()));
+    if decoded_width > 32_768 || decoded_height > 32_768 || decoded_bytes > 256 * 1024 * 1024 {
+        return Err(crate::error::Error::config(format!(
+            "decoded image exceeds preprocessing limits: {decoded_width}x{decoded_height}, approximately {decoded_bytes} bytes"
+        )));
+    }
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|error| crate::error::Error::config(format!("could not decode image: {error}")))?;
+    image.apply_orientation(orientation);
+
+    let (width, height) = image.dimensions();
+    let long_edge = width.max(height);
+    let rgb_source = DynamicImage::ImageRgb8(flatten_alpha_on_white(&image));
+    let resized = if long_edge > config.compression_max_long_edge {
+        let (new_width, new_height) =
+            scaled_dimensions(width, height, config.compression_max_long_edge);
+        resize_image(&rgb_source, new_width, new_height)?
+    } else {
+        rgb_source
+    };
+
+    let rgb = resized.to_rgb8();
+    let mut compressed = Vec::new();
+    JpegEncoder::new_with_quality(&mut compressed, config.compression_jpeg_quality)
+        .encode_image(&rgb)
+        .map_err(|error| {
+            crate::error::Error::config(format!("could not encode compressed image: {error}"))
+        })?;
+    Ok(compressed)
+}
+
+fn flatten_alpha_on_white(image: &DynamicImage) -> image::RgbImage {
+    if !image.has_alpha() {
+        return image.to_rgb8();
+    }
+    let (width, height) = image.dimensions();
+    let mut white = RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 255]));
+    image::imageops::overlay(&mut white, &image.to_rgba8(), 0, 0);
+    DynamicImage::ImageRgba8(white).to_rgb8()
+}
+
+fn scaled_dimensions(width: u32, height: u32, max_long_edge: u32) -> (u32, u32) {
+    if width >= height {
+        let scaled_height = u64::from(height) * u64::from(max_long_edge) / u64::from(width.max(1));
+        (
+            max_long_edge,
+            u32::try_from(scaled_height).unwrap_or(1).max(1),
+        )
+    } else {
+        let scaled_width = u64::from(width) * u64::from(max_long_edge) / u64::from(height.max(1));
+        (
+            u32::try_from(scaled_width).unwrap_or(1).max(1),
+            max_long_edge,
+        )
+    }
+}
+
+fn resize_image(
+    image: &DynamicImage,
+    width: u32,
+    height: u32,
+) -> crate::error::Result<DynamicImage> {
+    let mut destination = ResizeImage::new(width, height, fast_image_resize::PixelType::U8x3);
+    Resizer::new()
+        .resize(image, &mut destination, None)
+        .map_err(|error| crate::error::Error::config(format!("could not resize image: {error}")))?;
+
+    let resized = ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(
+        destination.width(),
+        destination.height(),
+        destination.into_vec(),
+    )
+    .ok_or_else(|| crate::error::Error::config("resized image buffer has an invalid length"))?;
+    Ok(DynamicImage::ImageRgb8(resized))
 }
 
 /// Guess a MIME type from a file extension.
@@ -220,6 +450,109 @@ fn looks_like_path(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageEncoder, RgbImage};
+
+    fn decode_data_uri(data_uri: &str) -> (&str, Vec<u8>) {
+        let data = data_uri.strip_prefix("data:").expect("data URI");
+        let (metadata, encoded) = data.split_once(',').expect("data URI comma");
+        let mime = metadata.split(';').next().expect("MIME");
+        (mime, BASE64_STANDARD.decode(encoded).expect("valid base64"))
+    }
+
+    fn noisy_png(width: u32, height: u32) -> Vec<u8> {
+        let mut image = RgbImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            let seed = x
+                .wrapping_mul(1_664_525)
+                .wrapping_add(y.wrapping_mul(1_013_904_223))
+                .wrapping_add(x.wrapping_mul(y));
+            *pixel = image::Rgb([
+                seed.to_le_bytes()[0],
+                seed.rotate_left(11).to_le_bytes()[0],
+                seed.rotate_left(19).to_le_bytes()[0],
+            ]);
+        }
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(
+                image.as_raw(),
+                width,
+                height,
+                image::ExtendedColorType::Rgb8,
+            )
+            .expect("encode PNG");
+        encoded
+    }
+
+    #[test]
+    fn recognition_url_is_passed_through_without_download() {
+        let url = "https://example.com/original.jpg";
+        let resolved = resolve_image_input_for_recognition(url, &ImageRecognitionConfig::default())
+            .expect("URL pass-through");
+        assert_eq!(resolved, url);
+    }
+
+    #[test]
+    fn recognition_image_at_threshold_is_not_recompressed() {
+        let bytes = b"already compressed image";
+        let input = encode_data_uri("image/jpeg", bytes);
+        let config = ImageRecognitionConfig {
+            compression_threshold_bytes: bytes.len() as u64,
+            ..ImageRecognitionConfig::default()
+        };
+
+        let resolved =
+            resolve_image_input_for_recognition(&input, &config).expect("unchanged inline image");
+
+        assert_eq!(resolved, input);
+    }
+
+    #[test]
+    fn recognition_large_inline_image_is_resized_and_compressed() {
+        let original = noisy_png(2400, 1600);
+        assert!(
+            original.len() > 1024 * 1024,
+            "fixture must exceed the default threshold"
+        );
+        let input = encode_data_uri("image/png", &original);
+        let config = ImageRecognitionConfig::default();
+
+        let resolved =
+            resolve_image_input_for_recognition(&input, &config).expect("compressed inline image");
+        let (mime, compressed) = decode_data_uri(&resolved);
+        let output =
+            image::load_from_memory(&compressed).expect("compressed output must remain decodable");
+
+        assert_eq!(mime, "image/jpeg");
+        assert!(compressed.len() < original.len());
+        assert_eq!(output.dimensions(), (2048, 1365));
+    }
+
+    #[test]
+    fn recognition_compression_can_be_disabled() {
+        let original = noisy_png(1200, 900);
+        let input = encode_data_uri("image/png", &original);
+        let config = ImageRecognitionConfig {
+            compression_enabled: false,
+            compression_threshold_bytes: 1,
+            ..ImageRecognitionConfig::default()
+        };
+
+        let resolved =
+            resolve_image_input_for_recognition(&input, &config).expect("compression disabled");
+
+        assert_eq!(resolved, input);
+    }
+
+    #[test]
+    fn recognition_transparent_image_is_flattened_on_white() {
+        let mut transparent = RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 0]));
+        transparent.put_pixel(32, 32, image::Rgba([255, 0, 0, 255]));
+        let flattened = flatten_alpha_on_white(&DynamicImage::ImageRgba8(transparent));
+
+        assert_eq!(flattened.get_pixel(0, 0), &image::Rgb([255, 255, 255]));
+        assert_eq!(flattened.get_pixel(32, 32), &image::Rgb([255, 0, 0]));
+    }
 
     #[test]
     fn resolve_image_input_rejects_missing_absolute_file_path() {

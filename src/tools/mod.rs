@@ -63,7 +63,7 @@ use rust_mcp_sdk::schema::{CallToolError, CallToolResult, Tool as McpTool};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::config::{AgnesConfig, AppConfig};
+use crate::config::{AgnesConfig, AppConfig, ImageRecognitionConfig};
 use crate::error::Result;
 use agnes_client::AgnesClient;
 
@@ -161,7 +161,11 @@ impl Default for ToolRegistry {
 /// Returns an error if the HTTP client cannot be constructed.
 pub fn create_default_registry(config: &AgnesConfig) -> Result<ToolRegistry> {
     let client = Arc::new(AgnesClient::new(config)?);
-    Ok(create_registry(&client, &config.disabled_tools))
+    Ok(create_registry(
+        &client,
+        &config.disabled_tools,
+        &ImageRecognitionConfig::default(),
+    ))
 }
 
 /// Build the default tool registry from the full application configuration.
@@ -175,10 +179,18 @@ pub fn create_default_registry(config: &AgnesConfig) -> Result<ToolRegistry> {
 /// fails.
 pub fn create_registry_from_app(config: &AppConfig) -> Result<ToolRegistry> {
     let client = Arc::new(AgnesClient::from_app(config)?);
-    Ok(create_registry(&client, &config.agnes.disabled_tools))
+    Ok(create_registry(
+        &client,
+        &config.agnes.disabled_tools,
+        &config.image_recognition,
+    ))
 }
 
-fn create_registry(client: &Arc<AgnesClient>, configured_disabled: &[String]) -> ToolRegistry {
+fn create_registry(
+    client: &Arc<AgnesClient>,
+    configured_disabled: &[String],
+    image_recognition_config: &ImageRecognitionConfig,
+) -> ToolRegistry {
     // Normalize the disabled list once: trim, drop empties, dedupe in order.
     let mut disabled: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -209,7 +221,10 @@ fn create_registry(client: &Arc<AgnesClient>, configured_disabled: &[String]) ->
 
     let mut registry = ToolRegistry::new();
     if !disabled.iter().any(|d| d == TOOL_IMAGE_RECOGNITION) {
-        registry = registry.register(image_recognition::ImageRecognitionTool::new(client.clone()));
+        registry = registry.register(image_recognition::ImageRecognitionTool::with_config(
+            client.clone(),
+            image_recognition_config.clone(),
+        ));
     }
     if !disabled.iter().any(|d| d == TOOL_GENERATE_IMAGE) {
         registry = registry.register(image::GenerateImageTool::new(client.clone()));

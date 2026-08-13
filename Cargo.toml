@@ -45,6 +45,8 @@ async-trait = "0.1"
 
 # Utilities
 base64 = "0.22"
+fast_image_resize = { version = "6.1", features = ["image"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 regex-lite = "0.1"
 urlencoding = "2.1"
 chrono = { version = "0.4", features = ["serde"] }
